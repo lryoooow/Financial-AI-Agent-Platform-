@@ -82,7 +82,7 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     else:
         if ip in _CGNAT_NET:
             return False
-    return bool(ip.is_global)
+    return bool(ip.is_global and not ip.is_multicast and not ip.is_unspecified)
 
 
 def _public_target(url: str) -> tuple:
@@ -93,7 +93,7 @@ def _public_target(url: str) -> tuple:
     if port not in (80, 443):
         raise ValueError("公开正文地址需使用标准 HTTP(S) 端口。")
     ips = [
-        ipaddress.ip_address(address[4][0])
+        ipaddress.ip_address(address[4][0].split("%", 1)[0])
         for address in socket.getaddrinfo(target.hostname, port, type=socket.SOCK_STREAM)
     ]
     if not ips or any(not _is_public_ip(ip) for ip in ips):
@@ -107,13 +107,17 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self.address = address
 
     def connect(self):
-        self.sock = self._context.wrap_socket(
-            socket.create_connection((self.address, self.port), timeout=self.timeout),
-            server_hostname=self.host,
-        )
+        raw = socket.create_connection((self.address, self.port), timeout=self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
 
 
 def _fetch_public(url: str) -> tuple[str, bytes]:
+    from urllib.parse import quote
+
     for _ in range(4):
         target, port, address = _public_target(url)
         if target.scheme == "https":
@@ -121,7 +125,9 @@ def _fetch_public(url: str) -> tuple[str, bytes]:
         else:
             connection = http.client.HTTPConnection(address, port, timeout=5)
         try:
-            path = (target.path or "/") + (f"?{target.query}" if target.query else "")
+            safe_path = quote(target.path or "/", safe="/:@!$&'()*+,;=-._~%")
+            safe_query = quote(target.query, safe="=&/:@!$'()*+,;=-._~%") if target.query else ""
+            path = safe_path + (f"?{safe_query}" if safe_query else "")
             connection.request("GET", path, headers={
                 "Host": target.netloc, "Accept": "text/html,text/plain",
                 "Accept-Encoding": "identity", "User-Agent": "JingYuan/2.0",

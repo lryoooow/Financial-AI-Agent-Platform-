@@ -12,13 +12,12 @@
 _draw_mark(simplified=True) —— 去掉弧线与端点圆，只留三柱 + 折线。
 
 产出（运行 `python -m finresearch.tools.make_brand_assets`）：
-- fronted/build/icon.ico            多分辨率（含 256×256，electron-builder / NSIS 必需）
+- fronted/build/icon.ico            多分辨率（含 256×256）
 - fronted/build/icon-512.png        大尺寸预览
 - fronted/public/favicon.ico        浏览器标签图标
 - fronted/src/app/assets/logo-mark.svg   应用内 Logo（矢量，TitleBar / Sidebar）
 - fronted/src/app/assets/logo-256.png
 - backend/packaging/app.ico         PyInstaller exe 图标
-- fronted/electron/icon.ico         运行时窗口/任务栏图标
 
 注意：所有 PIL import 必须放在函数内 —— PyInstaller 的 collect_submodules("finresearch")
 会静态扫描本模块，若顶层 import PIL 会触发对被排除的 PIL 的解析告警。运行期 App 永不导入本模块。
@@ -224,9 +223,8 @@ def main() -> None:
     build_dir = os.path.join(fronted, "build")
     public_dir = os.path.join(fronted, "public")
     assets_dir = os.path.join(fronted, "src", "app", "assets")
-    electron_dir = os.path.join(fronted, "electron")
     packaging_dir = os.path.join(proj_root, "backend", "packaging")
-    for d in (build_dir, public_dir, assets_dir, electron_dir, packaging_dir):
+    for d in (build_dir, public_dir, assets_dir, packaging_dir):
         os.makedirs(d, exist_ok=True)
 
     img = _draw_mark()
@@ -237,7 +235,6 @@ def main() -> None:
     ico_sizes = (16, 24, 32, 48, 64, 128, 256)
     _save_ico(os.path.join(build_dir, "icon.ico"), ico_sizes)
     _save_ico(os.path.join(packaging_dir, "app.ico"), ico_sizes)
-    _save_ico(os.path.join(electron_dir, "icon.ico"), ico_sizes)
     _save_ico(os.path.join(public_dir, "favicon.ico"), (16, 32, 48))
 
     with open(os.path.join(assets_dir, "logo-mark.svg"), "w", encoding="utf-8") as f:
@@ -249,7 +246,6 @@ def main() -> None:
         os.path.join(build_dir, "icon-512.png"),
         os.path.join(build_dir, "logo-1024.png"),
         os.path.join(packaging_dir, "app.ico"),
-        os.path.join(electron_dir, "icon.ico"),
         os.path.join(public_dir, "favicon.ico"),
         os.path.join(assets_dir, "logo-256.png"),
         os.path.join(assets_dir, "logo-mark.svg"),

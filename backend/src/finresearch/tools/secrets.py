@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import base64
 import ctypes
-import ctypes.wintypes
 import hashlib
 import os
 import re
 import socket
+import threading
 import uuid
 from functools import lru_cache
 from pathlib import Path
@@ -69,7 +69,7 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
 
 class _DATA_BLOB(ctypes.Structure):
     _fields_ = [
-        ("cbData", ctypes.wintypes.DWORD),
+        ("cbData", ctypes.c_uint32),
         ("pbData", ctypes.POINTER(ctypes.c_char)),
     ]
 
@@ -80,6 +80,8 @@ def _dpapi_funcs():
     if os.name != "nt":
         return None
     try:
+        import ctypes.wintypes
+
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
 
@@ -189,6 +191,9 @@ def _dpapi_unprotect(stored: str) -> str:
         return _dpapi_unprotect_raw(blob, _machine_fingerprint()).decode("utf-8")
 
 
+_FERNET_KEY_LOCK = threading.Lock()
+
+
 @lru_cache(maxsize=8)
 def _fernet(explicit: str, directory: str):
     from cryptography.fernet import Fernet
@@ -197,14 +202,40 @@ def _fernet(explicit: str, directory: str):
         key = hashlib.sha256(b"jingyuan-secret-v2\0" + explicit.encode()).digest()
     else:
         path = Path(directory) / ".secret-key"
-        try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            key = path.read_bytes()
-        else:
-            key = os.urandom(32)
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(key)
+        with _FERNET_KEY_LOCK:
+            if path.exists():
+                key = path.read_bytes()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                candidate = os.urandom(32)
+                tmp = path.with_name(f".secret-key.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+                try:
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(candidate)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    try:
+                        os.link(tmp, path)
+                        key = candidate
+                    except FileExistsError:
+                        key = path.read_bytes()
+                    except OSError:
+                        # Fallback for filesystems without hard-link support (e.g. FAT32/FUSE)
+                        try:
+                            fd2 = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        except FileExistsError:
+                            key = path.read_bytes()
+                        else:
+                            with os.fdopen(fd2, "wb") as output:
+                                output.write(candidate)
+                                output.flush()
+                            key = candidate
+                finally:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if len(key) != 32:
             raise ValueError("Local encryption key is invalid")
     return Fernet(base64.urlsafe_b64encode(key))

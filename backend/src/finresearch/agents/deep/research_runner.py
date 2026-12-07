@@ -110,6 +110,7 @@ async def run_research_direct(
     profile: Optional[dict],
     write_mode: Optional[str] = None,
     query: Optional[str] = None,
+    focus_stock: Optional[str] = None,
 ) -> AsyncIterator[str]:
     """按固定流程执行研究，产出 SSE 行。失败原因写入工具层存储的 "failure" 键，
     供 routes 落库（报告草稿同样从存储取回，与 agent 路径一致）。"""
@@ -121,7 +122,10 @@ async def run_research_direct(
         )
     }
     if tpl == "industry":
-        steps = [("prefetch_industry", {"industry_name": code.strip()})]
+        ind_args: dict[str, Any] = {"industry_name": code.strip()}
+        if focus_stock and focus_stock.strip():
+            ind_args["stock_code"] = focus_stock.strip().upper()
+        steps = [("prefetch_industry", ind_args)]
     else:
         steps = [("prefetch_basics", {"code": code.strip().upper()})]
     steps.append(("compose_report", {}))

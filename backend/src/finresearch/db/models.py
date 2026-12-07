@@ -37,6 +37,7 @@ class ResearchTask(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     code: Mapped[str] = mapped_column(String(32), index=True)
     name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    focus_stock: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     template: Mapped[str] = mapped_column(String(32), default="equity_deep")
     query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending/running/done/error

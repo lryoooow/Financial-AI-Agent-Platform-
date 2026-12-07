@@ -39,8 +39,9 @@ async def init_checkpointer() -> Tuple[Any, str]:
         if url.startswith("sqlite"):
             import aiosqlite
             from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+            from sqlalchemy.engine import make_url
 
-            path = url.split(":///", 1)[-1] if ":///" in url else url.split("://", 1)[-1]
+            path = make_url(url).database or (url.split(":///", 1)[-1] if ":///" in url else url.split("://", 1)[-1])
             # timeout=30：检查点与主库引擎共用 finresearch.db，对话每轮两边都写、会撞 SQLite
             # 写锁。给足 busy_timeout 让写操作等锁散去，而不是立即抛 `database is locked`
             # （那会冒泡成对话 500，尤其聊几轮后写频繁时）。

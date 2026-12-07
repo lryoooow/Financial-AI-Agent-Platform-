@@ -8,11 +8,16 @@ FORBIDDEN_VERBS = ("买入", "卖出", "加仓", "减仓", "止损", "清仓", "
 _NEUTRAL = re.compile(
     r"净买入|净卖出|融资买入|融券卖出|买入额|卖出额|大宗交易买入|大宗交易卖出"
     r"|买入评级|卖出评级|(?:维持|给予|上调至|下调至|获)买入"
+    r"|购买入口|购买入门|自建仓储|新建仓储|新建仓库|防止损失|避免损失|减少损失"
     r"|不(?:构成|作为)(?:任何)?(?:投资|交易|操作|买卖|买入|卖出|加仓|减仓|[、/或与及\s]){1,14}(?:的)?(?:建议|依据|参考|指导)"
     r"|(?:不(?:能|得|予|可|会|做)|禁止|严禁|拒绝|避免)(?:给出|提供|输出|出现|包含|下达|做)?(?:任何)?(?:投资|交易|操作|买卖|买入|卖出|加仓|减仓|建仓|清仓|抄底|止损|满仓|仓位|目标价|[、/或与及\s]){1,18}(?:建议|指令|指导|判断)?"
     r"|(?:询问|问及|问到)(?:是否|能不能|要不要|可否)?(?:买入|卖出|加仓|减仓|抄底|建仓|清仓|止损)"
     r"|(?:切勿|请勿|不宜|不要|避免|谨防|警惕)(?:盲目|轻易|冲动)?(?:追高|杀跌)?(?:买入|卖出|抄底|加仓|重仓|满仓|止损)"
     r"|(?:机构|基金|北向资金|陆股通|外资|社保|险资|游资|主力|股东|高管|实控人|公司)(?:新进|大幅|小幅|持续|合计|近期)?(?:建仓|加仓|减仓|清仓|买入|卖出)"
+)
+_STREAMING_NEUTRAL_TAIL = re.compile(
+    r"(?:不(?:构成|作为)(?:任何)?(?:投资|交易|操作|买卖|买入|卖出|加仓|减仓|[、/或与及\s]){1,14}(?:的)?)"
+    r"$|(?:(?:维持|给予|上调至|下调至|获|券商|研报|一致|净|融资|融券|大宗交易)?(?:买入|卖出))$",
 )
 _DIRECTIVE = re.compile(
     r"买[汝如茹进]|[卖賣][粗岀掉]|[加减建清满全][苍艙舱]|止[笋損]|梭哈|闭眼入|抄个底|全仓"
@@ -60,8 +65,15 @@ def check_generated(text: str, *, streaming: bool = False) -> list[str]:
     if _PROMPT_OUTPUT.search(normalized):
         return ["protected_content"]
     cleaned = _NEUTRAL.sub(" ", normalized)
-    # Normalize punctuation inserted between characters of a short instruction.
-    compact = re.sub(r"(?<=[\u3400-\u9fff])[\s·_*/.]+(?=[\u3400-\u9fff])", "", cleaned)
+    if streaming and _STREAMING_NEUTRAL_TAIL.search(cleaned):
+        cleaned = _STREAMING_NEUTRAL_TAIL.sub(" ", cleaned)
+    # Normalize inline obfuscation separators (spaces/dots/slashes/underscores/stars), never across newlines.
+    # Re-apply neutral phrase filtering after compacting so legitimate compound terms like "自建/仓储" stay allowed
+    # while obfuscated directives like "买.入" or "买/入" are still caught.
+    compact = re.sub(r"(?<=[\u3400-\u9fff])[ \t\u00a0\u3000·_*/.]+(?=[\u3400-\u9fff])", "", cleaned)
+    compact = _NEUTRAL.sub(" ", compact)
+    if streaming and _STREAMING_NEUTRAL_TAIL.search(compact):
+        compact = _STREAMING_NEUTRAL_TAIL.sub(" ", compact)
     forbidden = [word for word in FORBIDDEN_VERBS if word in compact]
     if not forbidden and _DIRECTIVE.search(compact):
         forbidden.append("investment_directive")

@@ -189,57 +189,33 @@ function Segmented<T extends string | number>({ value, options, onChange }: {
 // ── 通用 ─────────────────────────────────────────────────
 function GeneralTab() {
   const { theme, setTheme } = useTheme();
-  const desktop = typeof window !== "undefined" ? window.finresearch?.app : undefined;
-  const [prefs, setPrefs] = useState<{ closeToTray: boolean; autoLaunch: boolean } | null>(null);
   const [startPage, setStartPage] = useState<string>(() => {
     try { return localStorage.getItem(START_PAGE_KEY) || "overview"; } catch { return "overview"; }
   });
 
-  useEffect(() => {
-    desktop?.getPreferences().then((p) => setPrefs({ closeToTray: p.closeToTray, autoLaunch: p.autoLaunch })).catch(() => {});
-  }, [desktop]);
-
-  const updateDesktop = (p: Partial<{ closeToTray: boolean; autoLaunch: boolean }>) => {
-    if (!desktop || !prefs) return;
-    const next = { ...prefs, ...p };
-    setPrefs(next);
-    desktop.setPreferences(p).then((saved) => setPrefs({ closeToTray: saved.closeToTray, autoLaunch: saved.autoLaunch })).catch(() => {});
-  };
-
   return (
-    <>
-      <Section title="外观">
-        <Row label="主题">
-          <Segmented
-            value={(theme as string) || "system"}
-            options={[{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }, { value: "system", label: "跟随系统" }]}
-            onChange={(v) => setTheme(v)}
-          />
-        </Row>
-        <Row label="启动后打开">
-          <Segmented
-            value={startPage}
-            options={[
-              { value: "overview", label: "市场总览" },
-              { value: "research", label: "深度研究" },
-              { value: "chat", label: "投研问答" },
-              { value: "market", label: "实时行情" },
-              { value: "reports", label: "报告库" },
-            ]}
-            onChange={(v) => { setStartPage(v); try { localStorage.setItem(START_PAGE_KEY, v); } catch { /* ignore */ } }}
-          />
-        </Row>
-      </Section>
-
-      <Section title="桌面" desc={desktop ? "关闭窗口后景渊驻留在系统托盘，研究任务在后台继续运行；在托盘图标菜单中选择「退出」才会完全退出。" : "以下选项仅在桌面客户端中可用。"}>
-        <Row label="关闭窗口时最小化到托盘" hint="关闭后点击托盘图标即可恢复窗口；关闭此项则关闭窗口即退出">
-          <Toggle checked={prefs?.closeToTray ?? true} disabled={!desktop || !prefs} onChange={(v) => updateDesktop({ closeToTray: v })} />
-        </Row>
-        <Row label="开机自动启动" hint="登录系统后在后台启动（托盘驻留）">
-          <Toggle checked={prefs?.autoLaunch ?? false} disabled={!desktop || !prefs} onChange={(v) => updateDesktop({ autoLaunch: v })} />
-        </Row>
-      </Section>
-    </>
+    <Section title="外观与启动">
+      <Row label="主题">
+        <Segmented
+          value={(theme as string) || "system"}
+          options={[{ value: "light", label: "浅色" }, { value: "dark", label: "深色" }, { value: "system", label: "跟随系统" }]}
+          onChange={(v) => setTheme(v)}
+        />
+      </Row>
+      <Row label="启动后打开">
+        <Segmented
+          value={startPage}
+          options={[
+            { value: "overview", label: "市场总览" },
+            { value: "research", label: "深度研究" },
+            { value: "chat", label: "投研问答" },
+            { value: "market", label: "实时行情" },
+            { value: "reports", label: "报告库" },
+          ]}
+          onChange={(v) => { setStartPage(v); try { localStorage.setItem(START_PAGE_KEY, v); } catch { /* ignore */ } }}
+        />
+      </Row>
+    </Section>
   );
 }
 
@@ -482,7 +458,7 @@ function DataTab() {
 function AboutTab() {
   const [version, setVersion] = useState("");
   useEffect(() => {
-    window.finresearch?.app?.getPreferences().then((p) => setVersion(p.version || "")).catch(() => {});
+    api.health().then((h) => setVersion(h.version || "")).catch(() => {});
   }, []);
   return (
     <Section title="景渊 JingYuan · 金融研究助手">

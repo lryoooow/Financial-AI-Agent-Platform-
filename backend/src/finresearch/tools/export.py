@@ -253,49 +253,55 @@ def render_docx(doc: dict) -> bytes:
 # ────────────────────────────────────────────────────────────
 # PDF（reportlab + Windows TrueType 中文字体优先 / STSong-Light 兜底）
 # ────────────────────────────────────────────────────────────
+import threading as _threading
+
 _CJK_FONT_NAME: str | None = None
+_CJK_FONT_LOCK = _threading.Lock()
 
 
 def _ensure_cjk_font() -> str:
     global _CJK_FONT_NAME
     if _CJK_FONT_NAME:
         return _CJK_FONT_NAME
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    from reportlab.pdfbase.ttfonts import TTFont
+    with _CJK_FONT_LOCK:
+        if _CJK_FONT_NAME:
+            return _CJK_FONT_NAME
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfbase.ttfonts import TTFont
 
-    win_dir = Path(os.environ.get("WINDIR") or "C:/Windows") / "Fonts"
-    candidates = [
-        ("FinYaHei", win_dir / "msyh.ttc", 0),
-        ("FinDeng", win_dir / "Deng.ttf", None),
-        ("FinSimSun", win_dir / "simsun.ttc", 0),
-        ("FinSimHei", win_dir / "simhei.ttf", None),
-        ("FinMacHeiti", Path("/System/Library/Fonts/STHeiti Light.ttc"), 0),
-        ("FinMacSongti", Path("/System/Library/Fonts/Supplemental/Songti.ttc"), 0),
-        ("FinMacArialUni", Path("/Library/Fonts/Arial Unicode.ttf"), None),
-        ("FinLinuxZenHei", Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"), 0),
-        ("FinLinuxMicroHei", Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"), 0),
-        ("FinLinuxDroidFallback", Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"), None),
-    ]
-    for name, font_path, sub_idx in candidates:
-        if font_path.is_file():
-            try:
-                tt = TTFont(name, str(font_path), subfontIndex=sub_idx) if sub_idx is not None else TTFont(name, str(font_path))
-                pdfmetrics.registerFont(tt)
+        win_dir = Path(os.environ.get("WINDIR") or "C:/Windows") / "Fonts"
+        candidates = [
+            ("FinYaHei", win_dir / "msyh.ttc", 0),
+            ("FinDeng", win_dir / "Deng.ttf", None),
+            ("FinSimSun", win_dir / "simsun.ttc", 0),
+            ("FinSimHei", win_dir / "simhei.ttf", None),
+            ("FinMacHeiti", Path("/System/Library/Fonts/STHeiti Light.ttc"), 0),
+            ("FinMacSongti", Path("/System/Library/Fonts/Supplemental/Songti.ttc"), 0),
+            ("FinMacArialUni", Path("/Library/Fonts/Arial Unicode.ttf"), None),
+            ("FinLinuxZenHei", Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"), 0),
+            ("FinLinuxMicroHei", Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"), 0),
+            ("FinLinuxDroidFallback", Path("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"), None),
+        ]
+        for name, font_path, sub_idx in candidates:
+            if font_path.is_file():
                 try:
-                    pdfmetrics.registerFontFamily(name, normal=name, bold=name, italic=name, boldItalic=name)
+                    tt = TTFont(name, str(font_path), subfontIndex=sub_idx) if sub_idx is not None else TTFont(name, str(font_path))
+                    pdfmetrics.registerFont(tt)
+                    try:
+                        pdfmetrics.registerFontFamily(name, normal=name, bold=name, italic=name, boldItalic=name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _CJK_FONT_NAME = name
+                    return name
                 except Exception:  # noqa: BLE001
-                    pass
-                _CJK_FONT_NAME = name
-                return name
-            except Exception:  # noqa: BLE001
-                continue
-    try:
-        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-        _CJK_FONT_NAME = "STSong-Light"
-        return "STSong-Light"
-    except Exception:  # noqa: BLE001
-        return "Helvetica"
+                    continue
+        try:
+            pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+            _CJK_FONT_NAME = "STSong-Light"
+            return "STSong-Light"
+        except Exception:  # noqa: BLE001
+            return "Helvetica"
 
 
 def render_pdf(doc: dict) -> bytes:

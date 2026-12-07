@@ -312,11 +312,18 @@ class _StreamAccumulator:
         self.calls.feed_chunks(_wire_calls(delta.get("tool_calls")))
         value = delta.get("content")
         visible, inline = self.parser.feed(value) if isinstance(value, str) else ("", "")
+        orphan_closed = bool(self.parser.orphan_think_closed)
+        if orphan_closed:
+            self.parser.orphan_think_closed = False
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
         reasoning = (reasoning if isinstance(reasoning, str) else "") + inline
-        if not visible and not reasoning:
+        if not visible and not reasoning and not orphan_closed:
             return None
-        metadata = {"reasoning_content": reasoning} if reasoning else {}
+        metadata: dict[str, Any] = {}
+        if reasoning:
+            metadata["reasoning_content"] = reasoning
+        if orphan_closed:
+            metadata["orphan_think_closed"] = True
         return ChatGenerationChunk(message=AIMessageChunk(content=visible, additional_kwargs=metadata))
 
     def finish(self) -> ChatGenerationChunk:

@@ -330,7 +330,9 @@ export function ReportsLibrary({ tick, visible = true, initialQuery, initialRepo
             </div>
             {report && <SharePosterView open={poster} onOpenChange={setPoster} report={report} name={title} />}
           </> : hit ? <section className="overflow-auto p-4">
-            <h2 className="mb-3 font-medium">{hit.title || "知识库片段"}</h2><StructuredText content={hit.text || ""} />
+            <div className="mx-auto max-w-[760px]">
+              <h2 className="mb-3 font-medium">{hit.title || "知识库片段"}</h2><StructuredText content={hit.text || ""} />
+            </div>
           </section> : <div className="grid flex-1 place-content-center text-center text-muted-foreground">
             <BookOpen className="mx-auto mb-2 size-5" /><p>选择研报或知识片段开始阅读。</p>
           </div>}

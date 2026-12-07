@@ -415,11 +415,14 @@ def search(
     where = " AND " + " AND ".join(clauses) if clauses else ""
     try:
         with connect() as conn:
+            base_select = (
+                "SELECT c.id AS chunk_id, c.heading, c.text, c.chunk_index, c.embedding_blob, c.source_file,"
+                " d.id AS doc_id, d.kind, d.ref_id, d.title, d.ticker, d.name, d.template, d.as_of"
+                " FROM kb_chunks c JOIN kb_documents d ON d.id=c.doc_id"
+            )
             rows = [
                 dict(row) for row in conn.execute(
-                    "SELECT c.id AS chunk_id, c.heading, c.text, c.chunk_index, c.embedding_blob, c.source_file,"
-                    " d.id AS doc_id, d.kind, d.ref_id, d.title, d.ticker, d.name, d.template, d.as_of"
-                    " FROM kb_chunks c JOIN kb_documents d ON d.id=c.doc_id WHERE 1=1" + where + " ORDER BY c.id",
+                    base_select + " WHERE 1=1" + where + " ORDER BY c.id DESC LIMIT 12000",
                     args,
                 )
             ]
@@ -431,9 +434,23 @@ def search(
                     [match, *args, max(60, limit * 6)],
                 )
             ]
-            chosen = hybrid.rank(query, rows, lexical, limit)
-            for row in chosen:
-                row["adjacent"] = fetch_adjacent_chunks(conn, row["doc_id"], row["chunk_index"])
+            # Ensure older FTS5 lexical hits outside the recent vector scan window are never dropped.
+            seen_ids = {row["chunk_id"] for row in rows}
+            missing_ids = [cid for cid in lexical if cid not in seen_ids]
+            if missing_ids:
+                placeholders = ",".join("?" for _ in missing_ids)
+                rows.extend(
+                    dict(row) for row in conn.execute(
+                        base_select + f" WHERE c.id IN ({placeholders})" + where,
+                        [*missing_ids, *args],
+                    )
+                )
+        # Release global SQLite lock before CPU-heavy vector ranking / optional pgvector network I/O.
+        chosen = hybrid.rank(query, rows, lexical, limit)
+        if chosen:
+            with connect() as conn:
+                for row in chosen:
+                    row["adjacent"] = fetch_adjacent_chunks(conn, row["doc_id"], row["chunk_index"])
     except sqlite3.OperationalError:
         logger.warning("知识库检索暂不可用")
         return []

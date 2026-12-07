@@ -591,78 +591,101 @@ def get_kline(code: str, n: int = 60, adjust: str = "qfq", *, period: str = "dai
 
 
 # ────────────────────────────────────────────────────────────
-# 五档盘口（仅 AkShare；无可靠免费直连 5 档源，失败明确标注）
+# 五档盘口（AkShare 东财优先；东财传输断连/盘后空档时自动切 Sina 免费直连五档）
 # ────────────────────────────────────────────────────────────
-def get_bid_ask(code: str) -> dict:
-    """五档盘口（akshare，无可靠免费备用源；失败明确标注，不伪造）。
+_BID_ASK_EM_FAIL_AT = 0.0
+_BID_ASK_EM_BREAKER_S = 180.0
 
-    v1.6.0 修复（审计 P0：本接口此前 100% 死亡，三重契约错误）：
-    1. stock_bid_ask_em 接收**纯 6 位代码**并自行拼 secid（传 "sh600519" 会发出非法
-       secid=0.sh600519）；
-    2. 返回 DataFrame 是 item/value 两列（已核对打包内 akshare 源码），价格与挂单量是
-       **独立行**（sell_5 / sell_5_vol），不是并排列——旧代码对 dict 调 .iloc 必抛
-       AttributeError；
-    3. 行键是英文 sell_N/buy_N（非中文「卖五/买一」）。
-    """
+
+def get_bid_ask(code: str) -> dict:
+    """五档盘口（akshare 优先，传输断连自动切换 Sina 免费直连五档，失败明确标注不伪造）。"""
+    global _BID_ASK_EM_FAIL_AT
     raw = normalize_ticker(code)
     attempts: list[dict] = []
     t0 = time.perf_counter()
-    try:
-        import akshare as ak
-        df = ak.stock_bid_ask_em(symbol=raw)
-        if df is None or df.empty:
-            raise ValueError("空数据")
-        rec = {str(i): v for i, v in zip(df["item"], df["value"])}
+    em_err: Optional[Exception] = None
+    skip_em = _BID_ASK_EM_FAIL_AT > 0 and (time.monotonic() - _BID_ASK_EM_FAIL_AT) < _BID_ASK_EM_BREAKER_S
+    if not skip_em:
+        try:
+            import akshare as ak
+            df = ak.stock_bid_ask_em(symbol=raw)
+            if df is None or df.empty:
+                raise ValueError("空数据")
+            rec = {str(i): v for i, v in zip(df["item"], df["value"])}
 
-        # 显式档位表：卖五→卖一（asks 降序）、买一→买五（bids 升序），标签给前端中文
-        levels = [
-            ("sell", 5, "卖五"), ("sell", 4, "卖四"), ("sell", 3, "卖三"),
-            ("sell", 2, "卖二"), ("sell", 1, "卖一"),
-            ("buy", 1, "买一"), ("buy", 2, "买二"), ("buy", 3, "买三"),
-            ("buy", 4, "买四"), ("buy", 5, "买五"),
-        ]
+            # 显式档位表：卖五→卖一（asks 降序）、买一→买五（bids 升序），标签给前端中文
+            levels = [
+                ("sell", 5, "卖五"), ("sell", 4, "卖四"), ("sell", 3, "卖三"),
+                ("sell", 2, "卖二"), ("sell", 1, "卖一"),
+                ("buy", 1, "买一"), ("buy", 2, "买二"), ("buy", 3, "买三"),
+                ("buy", 4, "买四"), ("buy", 5, "买五"),
+            ]
 
-        def pick(side: str, i: int, label: str):
-            # 核验修复：push2 无该档数据时价格可为 '-'（fltt=2 哨兵）——旧实现 _f('-')=0.0
-            # 会渲染出「卖X 0.00 元」的假档位，违背零幻觉原则。哨兵值一律跳过该档。
-            p = rec.get(f"{side}_{i}")
-            if p is None or str(p).strip() in ("-", ""):
-                return None
-            v = rec.get(f"{side}_{i}_vol")
-            if v is None or str(v).strip() in ("-", ""):
-                v = 0
-            vol_shares = int(_f(v))
+            def pick(side: str, i: int, label: str):
+                p = rec.get(f"{side}_{i}")
+                if p is None or str(p).strip() in ("-", ""):
+                    return None
+                v = rec.get(f"{side}_{i}_vol")
+                if v is None or str(v).strip() in ("-", ""):
+                    v = 0
+                vol_shares = int(_f(v))
+                return {
+                    "label": label,
+                    "price": _f(p),
+                    "vol": vol_shares,
+                    "lots": int(round(vol_shares / 100.0)),
+                }
+
+            entries = [pick(s, i, lab) for s, i, lab in levels]
+            asks = [e for e in entries[:5] if e]
+            bids = [e for e in entries[5:] if e]
+            attempts.append({"source": "akshare", "ok": True})
+            _record("book", "akshare", True)
+            prov = make_provenance(source="akshare", endpoint="stock_bid_ask_em", raw_value=raw)
             return {
-                "label": label,
-                "price": _f(p),
-                "vol": vol_shares,
-                "lots": int(round(vol_shares / 100.0)),
+                "asks": asks, "bids": bids, "trading_date": _today(),
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                "provenance": _enrich(prov, trading_date=_today(), attempts=list(attempts)),
             }
+        except ValueError as e:
+            attempts.append({"source": "akshare", "ok": False, "error": str(e)})
+            _record("book", "akshare", False, str(e))
+            return {
+                "asks": [], "bids": [], "trading_date": "",
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                "provenance": _enrich(
+                    make_provenance(source="akshare", endpoint="stock_bid_ask_em", error=f"盘口暂不可用：{e}"),
+                    attempts=list(attempts),
+                ),
+            }
+        except Exception as e:  # noqa: BLE001
+            _BID_ASK_EM_FAIL_AT = time.monotonic()
+            em_err = e
+            attempts.append({"source": "akshare", "ok": False, "error": str(e)})
+            _record("book", "akshare", False, str(e))
+            logger.debug("akshare 盘口失败，切换 Sina 直连五档：%s", e)
 
-        entries = [pick(s, i, lab) for s, i, lab in levels]
-        asks = [e for e in entries[:5] if e]
-        bids = [e for e in entries[5:] if e]
-        attempts.append({"source": "akshare", "ok": True})
-        _record("book", "akshare", True)
-        prov = make_provenance(source="akshare", endpoint="stock_bid_ask_em", raw_value=raw)
+    try:
+        sina_book = market_provider.sina_bid_ask(raw)
+        attempts.append({"source": "sina", "ok": True})
+        _record("book", "sina", True)
+        t_day = sina_book.get("trading_date") or _today()
         return {
-            "asks": asks, "bids": bids, "trading_date": _today(),
+            "asks": sina_book["asks"],
+            "bids": sina_book["bids"],
+            "trading_date": t_day,
             "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-            "provenance": _enrich(prov, trading_date=_today(), attempts=list(attempts)),
+            "provenance": _enrich(sina_book["provenance"], trading_date=t_day, attempts=list(attempts)),
         }
-    except Exception as e:  # noqa: BLE001
-        attempts.append({"source": "akshare", "ok": False, "error": str(e)})
-        _record("book", "akshare", False, str(e))
-        logger.debug("get_bid_ask 失败（无免费直连源）：%s", e)
-        # 核验补：盘后 push2 各档返回 None，akshare 内部 None*100 直接 TypeError——
-        # 如实提示可能为非交易时段（上游限制，不伪造盘口）
-        hint = "（可能为非交易时段：盘口源在收盘后返回空档位）" if isinstance(e, TypeError) else ""
+    except Exception as e2:  # noqa: BLE001
+        attempts.append({"source": "sina", "ok": False, "error": str(e2)})
+        _record("book", "sina", False, str(e2))
+        hint = "（可能为非交易时段：盘口源在收盘后返回空档位）" if isinstance(em_err, TypeError) else ""
         return {
             "asks": [], "bids": [], "trading_date": "",
             "elapsed_ms": int((time.perf_counter() - t0) * 1000),
             "provenance": _enrich(
-                make_provenance(source="akshare", endpoint="stock_bid_ask_em",
-                                error=f"盘口暂不可用（akshare 失败，无免费直连源{hint}）：{e}"),
+                make_provenance(source="none", endpoint="bid_ask", error=f"盘口暂不可用{hint}：{em_err or e2}"),
                 attempts=list(attempts),
             ),
         }

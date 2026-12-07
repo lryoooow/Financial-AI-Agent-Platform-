@@ -71,6 +71,9 @@ _SRC_LABELS = {
     "eastmoney_search": "东方财富搜索（国内直连）",
     "serper": "Serper（Google 搜索）",
     "akshare": "AkShare（东方财富）",
+    "swsresearch": "申万宏源研究（官方直连）",
+    "legulegu": "乐咕乐股（申万估值）",
+    "ths": "同花顺（行业汇总）",
 }
 
 # v1.7.0：四段并行·并发 2（用户决策，见 config.report_llm_concurrency 决策史）——
@@ -177,10 +180,12 @@ def _section_guard(fact_text: str, fv: Optional[dict] = None) -> AnswerStreamSan
     evidence = NumberEvidence(fact_text, _fv_fields(fv))
     return AnswerStreamSanitizer(
         check_generated,
+        lookahead_chars=12,
         numeric_locator=lambda t, *, streaming=False: evidence.locate(
             t, streaming=streaming, financial_only=True
         ),
         max_redactions=3,
+        sentence_hold_chars=48,
     )
 
 
@@ -560,7 +565,12 @@ def _section_industry_company(fv: dict) -> str:
 # 证据分层与数据来源（规则生成——描述数据来源事实，不让模型写）
 # ────────────────────────────────────────────────────────────
 def _section_evidence_traceback(
-    findings: list, fv: dict, gen: dict, redacted_sections: Optional[dict] = None
+    findings: list,
+    fv: dict,
+    gen: dict,
+    redacted_sections: Optional[dict] = None,
+    *,
+    pending: bool = False,
 ) -> str:
     """证据分层。gen = {段标题: 'llm'|'template'|'insufficient'}，据此如实声明生成来源。
 
@@ -583,6 +593,16 @@ def _section_evidence_traceback(
         market_line = (
             f"【行情事实】实时快照来自 {src_label}，日 K 来自 {kline_label}。"
             "所有价位、成交量、技术指标均由本地工具库计算，未经人工调整。"
+        )
+    elif isinstance(fv.get("industry_valuation"), dict) and fv["industry_valuation"].get("items"):
+        iv = fv["industry_valuation"]
+        iv_items = iv.get("items") or []
+        iv_src = _industry_source_label(iv)
+        iv_as_of = str((iv_items[0] or {}).get("as_of") or "")
+        as_of_s = f"（数据时点 {iv_as_of}）" if iv_as_of else ""
+        market_line = (
+            f"【行业估值】来自 {iv_src}，共命中 {len(iv_items)} 个申万行业估值样本{as_of_s}。"
+            "本报告为纯行业研究，不涉及单只个股实时行情快照。"
         )
     else:
         market_line = (
@@ -628,7 +648,10 @@ def _section_evidence_traceback(
         if total_redacted > 0:
             sec_names = "、".join(k for k, v in redacted_sections.items() if v)
             lines.append(f"数值核验：其中 {sec_names} 共 {total_redacted} 处未能与事实块逐项核对的数值已标注「〔数值待核〕」隐去")
-    parts.append("【生成来源】" + ("；".join(lines) if lines else "全部由规则模板生成。") + "。本报告不构成投资建议。")
+    if pending:
+        parts.append("【生成来源】各分析章节撰写中，完成后将按实标注模型与模板来源。本报告不构成投资建议。")
+    else:
+        parts.append("【生成来源】" + ("；".join(lines) if lines else "全部由规则模板生成。") + "。本报告不构成投资建议。")
     return "\n".join(parts)
 
 
@@ -708,26 +731,49 @@ def _facts_landscape(fv: dict) -> str:
     )
 
 
+def _industry_source_label(iv: dict) -> str:
+    src = str(((iv.get("provenance") or {}).get("source")) or "").strip().lower()
+    if src == "swsresearch":
+        return "申万宏源研究"
+    if src == "legulegu":
+        return "乐咕乐股"
+    return "新浪"
+
+
 def _render_industry_valuation_facts(iv: dict) -> str:
     """把 search_industry 的申万行业估值渲染成事实块（数字全部来自工具，模型只引用）。"""
     lines = []
+    as_of = ""
     for it in (iv.get("items") or [])[:6]:
-        parts = [f"{it.get('name', '')}（{it.get('level', '')}，{it.get('constituents', 0)}只成份）"]
+        if not as_of and it.get("as_of"):
+            as_of = str(it.get("as_of"))
+        c_num = it.get("constituents") or 0
+        lv = it.get("level", "")
+        meta = f"{lv}，{c_num}只成份" if c_num else lv
+        parts = [f"{it.get('name', '')}（{meta}）" if meta else f"{it.get('name', '')}"]
         pe = it.get("pe_ttm")
         pb = it.get("pb")
         dy = it.get("dividend_yield")
+        chg = it.get("change_pct")
         if pe is not None:
             parts.append(f"TTM市盈率{pe}")
         if pb is not None:
             parts.append(f"市净率{pb}")
         if dy is not None:
             parts.append(f"股息率{dy}%")
+        if chg is not None:
+            parts.append(f"日涨跌幅{chg:+.2f}%")
         lines.append("· " + "，".join(parts))
-    warn = ""
+    notes = []
+    if iv.get("matched_via") and iv.get("requested_query"):
+        notes.append(f"（注：「{iv['requested_query']}」按申万官方分类映射到相关细分行业：{iv['matched_via']}。）")
     if (iv.get("levels_ok") or 0) < (iv.get("levels_total") or 0):
-        warn = "\n（注：部分层级取数失败，行业列表可能不完整。）"
+        notes.append("（注：部分层级取数失败，行业列表可能不完整。）")
     body = "\n".join(lines) if lines else facts.MISSING
-    return f"【申万行业估值·数据源新浪】\n{body}{warn}"
+    suffix = ("\n" + "\n".join(notes)) if notes else ""
+    src_label = _industry_source_label(iv)
+    date_tag = f" · 截至{as_of}" if as_of else ""
+    return f"【申万行业估值·数据源{src_label}{date_tag}】\n{body}{suffix}"
 
 
 def _facts_earnings(fv: dict) -> str:
@@ -768,7 +814,9 @@ def _section_landscape(fv: dict) -> str:
             if it.get("dividend_yield") is not None:
                 seg += f" 股息率{it['dividend_yield']}%"
             vals.append(seg)
-        parts.append("【申万行业估值·新浪】" + "；".join(vals) + "。")
+        parts.append(f"【申万行业估值·{_industry_source_label(iv)}】" + "；".join(vals) + "。")
+        if iv.get("matched_via") and iv.get("requested_query"):
+            parts.append(f"（注：「{iv['requested_query']}」对应申万细分行业：{iv['matched_via']}。）")
         if (iv.get("levels_ok") or 0) < (iv.get("levels_total") or 0):
             parts.append("（注：部分层级取数失败，行业列表可能不完整。）")
 
@@ -809,9 +857,33 @@ _SPEC_FUNDAMENTALS = SectionSpec("fundamentals", "基本面分析", _has_fins, _
 _SPEC_VALUATION = SectionSpec("valuation", "估值分析", _has_quote, _facts_valuation, _section_valuation)
 _SPEC_INDUSTRY = SectionSpec("industry", "行业与公司分析", _has_quote, _facts_industry, _section_industry_company)
 
+def _facts_focus_stock(fv: dict) -> str:
+    return facts.compose_facts(
+        facts.render_quote_facts(fv.get("quote", {})),
+        facts.render_indicator_facts(fv.get("indicators", [])),
+        facts.render_financial_facts(fv.get("fins", {})),
+        facts.render_news_facts(fv.get("news", []), fv.get("web", [])),
+    )
+
+
+def _section_focus_stock(fv: dict) -> str:
+    parts = []
+    if _has_quote(fv):
+        parts.append(_section_valuation(fv))
+    if _has_fins(fv):
+        parts.append(_section_fundamentals(fv))
+    if _has_indicators(fv):
+        parts.append(_section_technical(fv))
+    return "\n".join(parts) if parts else "（指定个股实盘与财务数据暂不足，本段暂不展开。）"
+
+
 # 模板专属段：只在真实证据/数据存在时组装，绝不放零数据套话
 _SPEC_LANDSCAPE = SectionSpec(
     "industry_landscape", "行业景气与竞争格局", _has_evidence, _facts_landscape, _section_landscape, 420,
+)
+_SPEC_FOCUS_STOCK = SectionSpec(
+    "focus_stock", "重点个股深度剖析", lambda fv: _has_quote(fv) or _has_fins(fv),
+    _facts_focus_stock, _section_focus_stock, 480,
 )
 _SPEC_EARNINGS = SectionSpec("earnings_review", "业绩快评", _has_fins, _facts_earnings, _section_fundamentals, 420)
 _SPEC_SCENARIO = SectionSpec(
@@ -829,8 +901,20 @@ SECTION_SPECS: dict[str, List[SectionSpec]] = {
 }
 
 
-def _section_specs(template: str) -> List[SectionSpec]:
-    return SECTION_SPECS.get((template or "equity_deep").strip(), SECTION_SPECS["equity_deep"])
+def _has_focus_stock_data(state: Optional[dict], fv: Optional[dict]) -> bool:
+    if not isinstance(state, dict) or not isinstance(fv, dict):
+        return False
+    if not (str(state.get("focus_stock_code") or "").strip() or str(state.get("focus_stock_name") or "").strip()):
+        return False
+    return _has_quote(fv) or _has_fins(fv)
+
+
+def _section_specs(template: str, fv: Optional[dict] = None, state: Optional[dict] = None) -> List[SectionSpec]:
+    tpl = (template or "equity_deep").strip()
+    specs = list(SECTION_SPECS.get(tpl, SECTION_SPECS["equity_deep"]))
+    if tpl == "industry" and _has_focus_stock_data(state, fv):
+        specs.append(_SPEC_FOCUS_STOCK)
+    return specs
 
 
 # ────────────────────────────────────────────────────────────
@@ -953,7 +1037,7 @@ async def _llm_section(state: ResearchState, spec: SectionSpec, fv: dict) -> tup
                     content, inline_rc = splitter.feed(_extract_token(chunk))
                     if splitter._saw_think_boundary:
                         saw_reasoning = True
-                    if splitter.orphan_think_closed:
+                    if splitter.orphan_think_closed or bool((getattr(chunk, "additional_kwargs", None) or {}).get("orphan_think_closed")):
                         splitter.orphan_think_closed = False
                         thinking += acc
                         acc = ""
@@ -1077,9 +1161,23 @@ def _compose_summary_block(state: ResearchState, fv: dict) -> str:
     disclaimer = "本内容仅供研究参考，不构成投资建议。"
     if template == "industry":
         evidence_count = len(fv.get("news") or []) + len(fv.get("web") or [])
+        if _has_focus_stock_data(state, fv):
+            stock_label = str(state.get("focus_stock_name") or quote.get("name") or name)
+            ind_label = str(state.get("industry_name") or industry or "目标行业")
+            return (
+                f"行业与重点个股联合摘要：围绕「{ind_label}」赛道估值与景气证据，重点剖析指定标的 {stock_label}。"
+                f"该股最新价 {m['price']}（涨跌幅 {m['change_pct']}），动态 PE {m['pe']}、PB {m['pb']}、ROE {roe_l}，"
+                f"营收同比 {facts.pct(rev_yoy, 1)}、净利润同比 {facts.pct(net_yoy, 1)}，技术状态为{direction}。{disclaimer}"
+            )
+        iv = fv.get("industry_valuation") or {}
+        iv_items = iv.get("items") or []
+        ind_label = str(state.get("industry_name") or name or industry or "目标行业")
+        via = iv.get("matched_via")
+        via_s = f"（对应申万细分行业：{via}）" if via else ""
         return (
-            f"行业研究摘要：{name}的行业归属为{industry or '未获取'}；本次取得可引用公开资讯 {evidence_count} 条。"
-            f"报告仅围绕已取得的行业景气、竞争格局和产业链证据展开，不以个股技术走势或估值替代行业结论。{disclaimer}"
+            f"行业研究摘要：围绕「{ind_label}」赛道{via_s}，本次取得申万官方行业估值 {len(iv_items)} 条、"
+            f"可引用公开资讯 {evidence_count} 条。报告仅围绕已取得的行业估值、景气度、竞争格局与产业链证据展开，"
+            f"不以个股技术走势替代行业结论。{disclaimer}"
         )
     if template == "earnings":
         return (
@@ -1249,11 +1347,23 @@ def _compose_risks(risk_flags: list, fv: dict) -> list:
     if net_yoy is not None and net_yoy < 0:
         risks.append(f"最新一期净利润同比 {net_yoy:.1f}%，盈利端承压")
     if not risks:
-        risks = [
-            "技术指标未触发明确风险信号",
-            "需关注宏观环境与行业景气度边际变化",
-            "估值受市场情绪与流动性影响可能显著波动",
-        ]
+        is_pure_industry = (
+            isinstance(fv.get("industry_valuation"), dict)
+            and bool(fv["industry_valuation"].get("items"))
+            and not facts.quote_usable(fv.get("quote"))
+        )
+        if is_pure_industry:
+            risks = [
+                "行业景气度受宏观周期、下游需求与产业政策节奏影响，存在不及预期风险",
+                "细分赛道竞争格局演化及技术迭代可能影响行业整体盈利水平",
+                "行业估值受市场风险偏好与流动性变化影响可能出现显著波动",
+            ]
+        else:
+            risks = [
+                "技术指标未触发明确风险信号",
+                "需关注宏观环境与行业景气度边际变化",
+                "估值受市场情绪与流动性影响可能显著波动",
+            ]
     risks.append("市场有风险，投资需谨慎；本报告不构成任何投资建议。")
     return risks
 
@@ -1271,13 +1381,33 @@ _SUMMARY_ALIASES = (
     "财报点评摘要", "风险评估摘要",
 )
 _SECTION_ALIASES: dict[str, tuple[str, ...]] = {
-    "technical": ("技术面分析", "技术面", "量价与技术面", "技术形态分析", "技术指标分析"),
-    "fundamentals": ("基本面分析", "基本面", "财务与基本面", "财务分析", "经营与财务分析", "基本面剖析"),
-    "valuation": ("估值分析", "估值水平", "估值与性价比", "估值匹配度", "估值评价"),
-    "industry": ("行业与公司分析", "公司与行业分析", "行业及公司分析", "行业竞争与公司地位", "公司与行业"),
-    "industry_landscape": ("行业景气与竞争格局", "行业景气与格局", "行业景气分析", "竞争格局与景气度", "行业分析"),
-    "earnings_review": ("业绩快评", "财报点评", "业绩点评", "核心业绩分析", "财报快评"),
-    "risk_scenario": ("风险情景与监测指标", "风险情景分析", "风险评估与情景", "情景分析与监测指标", "风险分析"),
+    "technical": (
+        "技术面分析", "技术面", "量价与技术面", "技术面与量价分析", "技术形态分析", "技术指标分析",
+    ),
+    "fundamentals": (
+        "基本面分析", "基本面", "财务与基本面", "基本面与财务分析", "财务分析", "财务与盈利分析",
+        "经营与财务分析", "基本面剖析",
+    ),
+    "valuation": (
+        "估值分析", "估值水平", "估值与性价比", "估值与性价比分析", "估值匹配度", "估值评价",
+    ),
+    "industry": (
+        "行业与公司分析", "公司与行业分析", "行业及公司分析", "行业竞争与公司地位", "行业地位与竞争格局",
+        "公司与行业地位", "公司与行业",
+    ),
+    "industry_landscape": (
+        "行业景气与竞争格局", "行业景气与格局", "行业景气分析", "行业景气度分析", "竞争格局与景气度", "行业分析",
+    ),
+    "focus_stock": (
+        "重点个股深度剖析", "指定个股深度剖析", "代表个股深度剖析", "个股深度剖析", "目标个股分析", "个股分析",
+    ),
+    "earnings_review": (
+        "业绩快评", "财报点评", "业绩点评", "业绩点评与财务质量", "核心业绩分析", "财报快评",
+    ),
+    "risk_scenario": (
+        "风险情景与监测指标", "风险情景与关键监测指标", "风险情景分析", "风险评估与情景",
+        "情景分析与监测指标", "风险分析",
+    ),
 }
 
 
@@ -1291,8 +1421,14 @@ def _summary_facts_block(state: ResearchState, fv: dict) -> str:
     template = (state.get("template") or "equity_deep").strip()
     if template == "industry":
         prof = fv.get("profile") or {}
+        ind_label = str(state.get("industry_name") or prof.get("name") or state.get("normalized_ticker") or "未获取")
+        if _has_focus_stock_data(state, fv):
+            return (
+                f"【摘要事实】行业：{ind_label}（同时联动剖析指定个股）。\n"
+                + SUMMARY_FACTS_TEMPLATE.format(**_summary_facts(state, fv))
+            )
         return (
-            f"【摘要事实】行业：{prof.get('name') or state.get('normalized_ticker') or '未获取'}。"
+            f"【摘要事实】行业：{ind_label}。"
             "行业摘要只能引用下方「行业景气与竞争格局」事实块中的数字与证据。"
         )
     return "【摘要事实】\n" + SUMMARY_FACTS_TEMPLATE.format(**_summary_facts(state, fv))
@@ -1481,7 +1617,7 @@ async def _llm_report_stream(
                 continue
             part = parts[idx]
             _start(idx)
-            if part.forbidden or part.capped:
+            if part.closed or part.forbidden or part.capped:
                 continue
             tok = text if part.acc else text.lstrip()
             if not tok:
@@ -1489,10 +1625,14 @@ async def _llm_report_stream(
             part.acc += tok
             delta = part.guard.feed(tok)
             part.forbidden |= delta.compliance_triggered
-            if not part.forbidden:
+            if part.forbidden:
+                # 命中合规/数值硬拦截时立即收口并下发规则回退，避免静默冻结等待整章写完才闪现替换
+                _close(idx)
+            else:
                 _push_token(idx, delta.visible_text)
-            if (not thinks or saw_reasoning) and len(part.guard.visible_text) >= part.cap:
-                part.capped = True
+                if (not thinks or saw_reasoning) and len(part.guard.visible_text) >= part.cap:
+                    part.capped = True
+                    _close(idx)
         last = parts[-1]
         return not (cur == len(parts) - 1 and (last.capped or last.forbidden))
 
@@ -1523,7 +1663,7 @@ async def _llm_report_stream(
                         content, inline_rc = splitter.feed(_extract_token(chunk))
                         if splitter._saw_think_boundary:
                             saw_reasoning = True
-                        if splitter.orphan_think_closed:
+                        if splitter.orphan_think_closed or bool((getattr(chunk, "additional_kwargs", None) or {}).get("orphan_think_closed")):
                             splitter.orphan_think_closed = False
                             # 网关预填 <think> 仅输出裸 </think> 时，若思考链内提前复述了 ## 小节标题，
                             # cur 可能已推进到 >0；必须全量归还到思考链并重置解析器与前端临时章节。
@@ -1634,15 +1774,23 @@ async def report_node(state: ResearchState) -> dict:
     profile = fv.get("profile", {})
     ind_items = ((fv.get("industry_valuation") or {}).get("items") or []) if isinstance(fv.get("industry_valuation"), dict) else []
     ind_top_name = str(ind_items[0].get("name") or "") if ind_items and isinstance(ind_items[0], dict) else ""
-    name = (
-        quote.get("name", "")
-        or profile.get("name", "")
-        or str(state.get("industry_name") or "")
-        or ind_top_name
-    )
+    focus_stock_name = str(state.get("focus_stock_name") or "").strip()
+    ind_display = str(state.get("industry_name") or "").strip() or ind_top_name
+    if template == "industry" and focus_stock_name:
+        name = f"{ind_display} · {focus_stock_name}" if ind_display else focus_stock_name
+    else:
+        name = (
+            quote.get("name", "")
+            or profile.get("name", "")
+            or str(state.get("industry_name") or "")
+            or ind_top_name
+        )
 
     sections_t0 = time.perf_counter()
-    specs = _section_specs(template)
+    specs = _section_specs(template, fv, state)
+    # 取数完成即下发结构化骨架（财务表/催化剂/客观风险指标/证据预览/风险/来源/免责声明），
+    # 让前端在正文开流前即完成最终排版占位，彻底消除 done 时 70%+ 报告内容突然闪现与页面跳动。
+    _stream_push(build_report_scaffold(state, fv, findings))
     if _write_mode(state) == "stream":
         # v1.8.0 默认：单次流式（摘要 → 各段首尾相接逐 token 外发；思维链只出现一次）
         for spec in specs:
@@ -1690,6 +1838,64 @@ async def _write_sections_parallel(state: ResearchState, specs: List[SectionSpec
     return summary, list(results)
 
 
+def _build_risk_metrics_section(findings: list) -> Optional[dict]:
+    """基于 prefetch 已算好的 250 日风险指标构造确定性章节（流式骨架与终稿共用）。"""
+    risk_metrics = _find(findings, "risk_metrics").get("risk") or {}
+    if not risk_metrics:
+        return None
+    unsigned_pct = (
+        lambda key: facts.pct(risk_metrics[key] * 100, 2, signed=False)
+        if risk_metrics.get(key) is not None else facts.MISSING
+    )
+    signed_pct = (
+        lambda key: facts.pct(risk_metrics[key] * 100, 2, signed=True)
+        if risk_metrics.get(key) is not None else facts.MISSING
+    )
+    dd_span = ""
+    if risk_metrics.get("drawdown_from") and risk_metrics.get("drawdown_to"):
+        dd_span = f"（{risk_metrics['drawdown_from']} 至 {risk_metrics['drawdown_to']}）"
+    sample_days = risk_metrics.get("sample_days")
+    sample_str = f"近 {sample_days} 个交易日，" if sample_days else ""
+    return {
+        "title": "客观风险指标",
+        "body": (
+            f"年化波动率 {unsigned_pct('annualized_volatility')}，最大回撤 {signed_pct('max_drawdown')}{dd_span}，"
+            f"Beta {facts.fmt(risk_metrics.get('beta'), 2)}，Sharpe {facts.fmt(risk_metrics.get('sharpe'), 2)}。"
+            f"历史法 95% 日频 VaR {unsigned_pct('var_95')}，CVaR {unsigned_pct('cvar_95')}。"
+            f"样本区间：{sample_str}截至 {risk_metrics.get('as_of') or '—'}，基准为沪深300，日频年化按 252 个交易日。"
+        ),
+    }
+
+
+def _build_sources(state: dict) -> list[dict]:
+    citations = state.get("citations", []) or []
+    return [
+        {"title": c.get("title", ""), "url": c.get("url", ""), "date": c.get("date", "")}
+        for c in citations
+    ] or [
+        {"title": "akshare 行情与财务", "url": "akshare", "date": state.get("data_as_of", "")}
+    ]
+
+
+def build_report_scaffold(state: dict, fv: dict, findings: list) -> dict:
+    """在正文开写前构造已确定就绪的报告结构化骨架事件。"""
+    template = state.get("template", "equity_deep")
+    return {
+        "type": "report_scaffold",
+        "as_of": state.get("data_as_of") or "—",
+        "catalyst": _compose_catalyst(fv, template),
+        "financials": fv.get("fins") or {"years": [], "rows": []},
+        "risk_metrics_section": _build_risk_metrics_section(findings),
+        "evidence_section": {
+            "title": "证据分层与数据来源",
+            "body": _section_evidence_traceback(findings, fv, {}, pending=True),
+        },
+        "risks": _compose_risks(state.get("risk_flags") or [], fv),
+        "sources": _build_sources(state),
+        "disclaimer": report_tool.DISCLAIMER,
+    }
+
+
 def _assemble_report(
     state: ResearchState,
     fv: dict,
@@ -1722,48 +1928,26 @@ def _assemble_report(
         sections.append({"title": spec.title, "body": body})
 
     # 证据分层与数据来源（规则生成，不让模型写；如实上报每段的生成来源）
-    risk_metrics = _find(findings, "risk_metrics").get("risk") or {}
-    if risk_metrics:
-        unsigned_pct = (
-            lambda key: facts.pct(risk_metrics[key] * 100, 2, signed=False)
-            if risk_metrics.get(key) is not None else facts.MISSING
-        )
-        signed_pct = (
-            lambda key: facts.pct(risk_metrics[key] * 100, 2, signed=True)
-            if risk_metrics.get(key) is not None else facts.MISSING
-        )
-        dd_span = ""
-        if risk_metrics.get("drawdown_from") and risk_metrics.get("drawdown_to"):
-            dd_span = f"（{risk_metrics['drawdown_from']} 至 {risk_metrics['drawdown_to']}）"
-        sample_days = risk_metrics.get("sample_days")
-        sample_str = f"近 {sample_days} 个交易日，" if sample_days else ""
-        sections.append({"title": "客观风险指标", "body": (
-            f"年化波动率 {unsigned_pct('annualized_volatility')}，最大回撤 {signed_pct('max_drawdown')}{dd_span}，"
-            f"Beta {facts.fmt(risk_metrics.get('beta'), 2)}，Sharpe {facts.fmt(risk_metrics.get('sharpe'), 2)}。"
-            f"历史法 95% 日频 VaR {unsigned_pct('var_95')}，CVaR {unsigned_pct('cvar_95')}。"
-            f"样本区间：{sample_str}截至 {risk_metrics.get('as_of') or '—'}，基准为沪深300，日频年化按 252 个交易日。"
-        )})
+    risk_section = _build_risk_metrics_section(findings)
+    if risk_section:
+        sections.append(risk_section)
+    evidence_body = _section_evidence_traceback(findings, fv, gen, state.get("_redacted_sections"))
     sections.append({
         "title": "证据分层与数据来源",
-        "body": _section_evidence_traceback(findings, fv, gen, state.get("_redacted_sections")),
+        "body": evidence_body,
     })
 
     catalyst = _compose_catalyst(fv, template)
     risks = _compose_risks(state.get("risk_flags") or [], fv)
     sections_ms = int((time.perf_counter() - sections_t0) * 1000)
 
-    citations = state.get("citations", []) or []
-    sources = [
-        {"title": c.get("title", ""), "url": c.get("url", ""), "date": c.get("date", "")}
-        for c in citations
-    ] or [
-        {"title": "akshare 行情与财务", "url": "akshare", "date": state.get("data_as_of", "")}
-    ]
+    sources = _build_sources(state)
 
-    # 行业研究：normalized_ticker 已是申万行业代码（801735.SI），不能过 to_market_ticker——
-    # 那会把 .SI 误当个股后缀改成 .SZ，污染成不存在的股票代码。
+    # 行业研究：若指定了联合分析个股，则以该股票标准代码作为主 ticker（便于研报台账与跟踪）；
+    # 纯行业研究保留申万行业代码（801735.SI），不经 to_market_ticker 改写。
+    _focus_code = str(state.get("focus_stock_code") or "").strip()
     _raw_code = state.get("normalized_ticker") or state.get("code", "")
-    _ticker = _raw_code if state.get("is_industry") else to_market_ticker(_raw_code)
+    _ticker = to_market_ticker(_focus_code) if _focus_code else (_raw_code if state.get("is_industry") else to_market_ticker(_raw_code))
     usable_quote = fv.get("quote") if facts.quote_usable(fv.get("quote")) else None
     doc = report_tool.build_doc(
         ticker=_ticker,

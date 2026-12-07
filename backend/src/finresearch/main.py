@@ -92,12 +92,24 @@ async def lifespan(app: FastAPI):
     finally:
         _kb_task.cancel()
         scheduler.cancel()
-        await asyncio.gather(_kb_task, scheduler, return_exceptions=True)
-        await close_research_runtimes()
-        from .mcp.service import close_all_clients
+        try:
+            await asyncio.wait_for(asyncio.gather(_kb_task, scheduler, return_exceptions=True), timeout=3.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("后台任务收尾超时或异常：%s", exc)
+        try:
+            await asyncio.wait_for(close_research_runtimes(), timeout=4.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("研究任务收尾超时或异常：%s", exc)
+        try:
+            from .mcp.service import close_all_clients
 
-        await close_all_clients()
-        await close_checkpointer()
+            await asyncio.wait_for(close_all_clients(), timeout=4.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MCP 客户端关闭超时或异常：%s", exc)
+        try:
+            await asyncio.wait_for(close_checkpointer(), timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("检查点关闭超时或异常：%s", exc)
         logger.info("关闭。")
 
 
@@ -132,6 +144,11 @@ app.add_middleware(
 trusted_hosts = [item.strip() for item in settings.fin_trusted_hosts.split(",") if item.strip()]
 if (not settings.fin_web or not settings.fin_access_token) and not trusted_hosts:
     trusted_hosts = ["localhost", "127.0.0.1", "[::1]"]
+elif trusted_hosts and "*" not in trusted_hosts:
+    # Always allow local loopback healthchecks (e.g. Docker HEALTHCHECK -> http://127.0.0.1:9527/api/health).
+    for loopback in ("127.0.0.1", "localhost"):
+        if loopback not in trusted_hosts:
+            trusted_hosts.append(loopback)
 if trusted_hosts:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts, www_redirect=False)
 

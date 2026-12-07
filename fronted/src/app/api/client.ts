@@ -433,6 +433,7 @@ export interface ResearchTaskSummary {
   id: string;
   code: string;
   name?: string;
+  focus_stock?: string | null;
   template: string;
   query?: string | null;
   status: "pending" | "running" | "done" | "error";
@@ -542,7 +543,13 @@ export interface MarketOverview {
     trading_date?: string; comparison_date?: string; turnover_partial?: boolean;
     provenance?: { source?: string; fetched_at?: string; error?: string | null };
   };
-  industries: { code: string; name: string; changePct: number | null; net_flow_yuan: number | null; flow_provenance?: { source?: string } }[];
+  industries: { code: string; name: string; changePct: number | null; net_flow_yuan: number | null; flow_provenance?: { source?: string } | null }[];
+  fund_flows?: {
+    source?: string;
+    source_key?: string;
+    inflows?: { name: string; changePct: number | null; net_flow_yuan: number; leader?: string | null }[];
+    outflows?: { name: string; changePct: number | null; net_flow_yuan: number; leader?: string | null }[];
+  };
   industry_error?: string | null;
 }
 
@@ -624,7 +631,10 @@ async function readChatResponse(r: Response, handlers: ChatHandlers) {
     }
     throw new Error(detail || "会话请求失败（HTTP " + r.status + "）");
   }
-  if (!r.headers.get("Content-Type")?.includes("text/event-stream")) return;
+  if (!r.headers.get("Content-Type")?.includes("text/event-stream")) {
+    handlers.onError?.("服务返回了非流式响应，请检查网络代理或稍后重试。");
+    return;
+  }
   const reader = r.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
@@ -672,7 +682,7 @@ async function chatRequest(path: string, payload: unknown, handlers: ChatHandler
 export const api = {
   base: API_BASE,
 
-  health: () => getJson<{ status: string; db: string; llm: string }>("/api/health"),
+  health: () => getJson<{ status: string; db: string; llm: string; version?: string }>("/api/health"),
   watchlist: () => getJson<{ groups: WatchlistGroup[] }>("/api/watchlist"),
   addWatchlist: (body: WatchlistChange) => postJson<{ id?: string; items?: WatchlistItem[]; duplicates?: number }>("/api/watchlist", body, undefined, 90_000),
   updateWatchlist: (body: WatchlistChange) => putJson<{ ok: boolean }>("/api/watchlist", body, 30_000, "PATCH"),
@@ -827,16 +837,33 @@ export const api = {
     template = "equity_deep",
     query?: string,
     llm?: LlmConfig,
-    opts?: { conversationId?: string; name?: string },
+    opts?: { conversationId?: string; name?: string; focusStock?: string },
   ) =>
-    postJson<{ task_id: string; reused?: boolean; conversation?: ChatConversation; messages?: ChatMessage[] }>(
+    postJson<{
+      task_id: string;
+      reused?: boolean;
+      code?: string;
+      name?: string;
+      template?: string;
+      focus_stock?: string | null;
+      conversation?: ChatConversation;
+      messages?: ChatMessage[];
+    }>(
       "/api/research",
-      { code, template, query, llm, conversation_id: opts?.conversationId, name: opts?.name },
+      {
+        code,
+        template,
+        query,
+        llm,
+        conversation_id: opts?.conversationId,
+        name: opts?.name,
+        focus_stock: opts?.focusStock,
+      },
     ).then((res) => {
       try {
         window.dispatchEvent(
           new CustomEvent("finresearch:research-created", {
-            detail: { ...res, code, template, query, name: opts?.name },
+            detail: { ...res, code: res.code || code, template: res.template || template, query, name: res.name || opts?.name },
           }),
         );
       } catch {}
@@ -935,7 +962,7 @@ export const api = {
     ),
 };
 
-/** 桌面/浏览器通用报告下载（fetch + Blob + 延迟释放 ObjectURL，兼容 Electron will-navigate 拦截）。 */
+/** 桌面/浏览器通用报告下载（fetch + Blob + 延迟释放 ObjectURL，兼容 WebView2/浏览器下载）。 */
 export async function downloadReportFile(
   id: string,
   format: ReportFormat,

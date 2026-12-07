@@ -145,8 +145,10 @@ def app_data_dir() -> str:
 
 
 def resolve_db_url() -> str:
-    """解析最终 DB URL：显式优先；否则桌面默认 SQLite（单文件）。"""
+    """解析最终 DB URL：显式优先；否则桌面默认 SQLite（单文件，正确转义 # / ? 等特殊字符）。"""
     if settings.database_url:
         return settings.database_url
+    from sqlalchemy.engine import URL
+
     path = os.path.join(app_data_dir(), "finresearch.db").replace(os.sep, "/")
-    return f"sqlite+aiosqlite:///{path}"
+    return URL.create("sqlite+aiosqlite", database=path).render_as_string(hide_password=False)

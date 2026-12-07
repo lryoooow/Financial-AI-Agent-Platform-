@@ -7,13 +7,13 @@
 **面向个人投资者的本地优先 · 可自部署 A 股 AI 投研工作台**
 
 [![Release](https://img.shields.io/badge/release-v0.1.1%20Preview-D8B24A)](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Web%20%2F%20Docker-0B1220)](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-365%20passed-10B981)](backend/tests)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-0B1220)](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest)
+[![Tests](https://img.shields.io/badge/tests-394%20passed-10B981)](backend/tests)
 [![License](https://img.shields.io/badge/license-%E4%BB%85%E9%99%90%E4%B8%AA%E4%BA%BA%E9%9D%9E%E5%95%86%E4%B8%9A%E4%BD%BF%E7%94%A8-8B5CF6)](LICENSE)
 
 **简体中文** · [English](README.en.md)
 
-[v0.1.1 版本与更新说明](#-v011-版本与本轮更新说明) · [界面与功能导览](#️-界面与功能全景导览) · [下载与发行包](#-三种开箱运行形态) · [命令行启动指南](#️-命令行启动与自部署全指南) · [系统架构与安全](#️-系统架构与数据安全)
+[v0.1.1 版本与更新说明](#-v011-版本与本轮更新说明) · [界面与功能导览](#️-界面与功能全景导览) · [下载与发行包](#-两种开箱运行形态) · [命令行启动指南](#️-命令行启动与自部署全指南) · [系统架构与安全](#️-系统架构与数据安全)
 
 </div>
 
@@ -30,7 +30,7 @@
   - 统一暗色沉浸感：接入 `<meta name="color-scheme">` 首屏零闪烁画布、暖金品牌 `accent-color` 原生复选框/滑块，以及高对比低干扰暗色滚动条；
   - 消除子页面重复叠放的模型选择器，将问答页刺眼的大面积亮黄用户气泡重塑为微金描边深色浮层，修复粘性表格首列斑马纹底色色差，并升级 `field-sizing: content` 自适应输入框与原生 `<dialog closedby="any">` 灯箱。
 - **六大核心投研工作台**：覆盖市场总览、看盘与自选（含五维事实体检）、独立深度研究任务台、多轮投研问答（含右侧交互式产物抽屉）、报告与混合知识库（含跨期事实对账单与高清长图分享）、设置与交易日盘后自动巡检推送。
-- **十模块解耦智能体引擎与三种运行形态**：底层框架依赖严格收敛于 `engine/` 防腐层，全仓通过 **365 项自动化回归测试**；同步提供 **自部署同源 Web / Docker 版**、**Windows / macOS 桌面安装版** 与 **免安装解压即用便携版**。
+- **十模块解耦智能体引擎与纯 PyInstaller 原生独立桌面端**：底层框架依赖严格收敛于 `engine/` 防腐层，完成全模块稳定性审计修复；全面移除 Electron 重型壳，改用 **PyInstaller + pywebview 系统原生独立窗口**（Windows Edge WebView2 / macOS `.app` WKWebView，Linux 优先 WebKitGTK 并自动降级独立应用窗口）+ **自部署同源 Web / Docker 版**。
 
 ---
 
@@ -84,28 +84,22 @@
 
 ---
 
-## 📦 三种开箱运行形态
+## 📦 两种开箱运行形态
 
-直接前往 [**GitHub Releases (v0.1.1)**](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest) 下载预构建好的发行包，所有桌面包均已内置独立 Python 3.13 投研引擎与前端界面，**无需在本机安装 Python 或 Node.js**：
+直接前往 [**GitHub Releases (v0.1.1)**](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest) 下载预构建好的便携包，内置独立 Python 3.13 投研引擎与前端静态资源，**无需在本机安装 Python、Node.js 或 Electron**：
 
-### 形态一：免安装解压即用版（绿色压缩包 / 单文件便携版）
+### 形态一：纯 PyInstaller 原生独立窗口桌面端（Windows / macOS / Linux）
 
 | 平台与形态 | 发行文件名 | 运行与数据存储说明 |
 | :--- | :--- | :--- |
-| **Windows 绿色压缩包** | `JingYuan-0.1.1-win-x64-portable.zip` | 解压到任意目录，双击 `JingYuan.exe` 直接运行；内置 `.portable` 标记，数据独立保存在同级 `portable-data/` 目录 |
-| **Windows 单文件便携版** | `JingYuan-Portable-0.1.1.exe` | 无需解压，双击直接启动，适合随身携带 |
-| **macOS 免安装压缩包** | `JingYuan-0.1.1-mac-arm64-portable.zip`<br>`JingYuan-0.1.1-mac-x64-portable.zip` | 分别适配 Apple Silicon（M 系列芯片）与 Intel 芯片，解压后直接运行 |
+| **Windows 标准安装版** | `JingYuan-Setup-0.1.1.exe` | 标准向导安装，双击以系统原生独立窗口（Edge WebView2）打开，支持桌面/开始菜单快捷方式与控制面板卸载；数据保存在 `%APPDATA%\FinResearch`，覆盖升级自动保留 |
+| **Windows 绿色便携版** | `JingYuan-0.1.1-win-x64-portable.zip` | 解压到任意目录，双击 `JingYuan.exe` 直接以原生独立窗口启动；内置 `.portable` 标记，数据独立保存在同级 `portable-data/` 目录 |
+| **macOS 独立桌面版** | `JingYuan-0.1.1-mac-arm64-portable.zip`<br>`JingYuan-0.1.1-mac-x64-portable.zip` | 分别适配 Apple Silicon（M 系列芯片）与 Intel 芯片，提供 `JingYuan.app` 原生应用包，调用系统 WKWebView 独立窗口运行 |
+| **Linux 独立桌面版** | `JingYuan-0.1.1-linux-x64-portable.tar.gz` | 优先调用系统 WebKitGTK 原生独立窗口，未安装 WebKitGTK 时自动降级为独立无地址栏应用窗口（Chromium `--app` / 默认浏览器） |
 
-### 形态二：桌面标准安装版（Windows + macOS）
+> **系统首次运行提示**：由于个人开源项目暂未购买商业代码签名证书，Windows 首次打开若出现 SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可；macOS 若提示无法验证开发者，可在终端对解压目录执行 `xattr -cr ./JingYuan` 后正常打开。如需后台静默启动不自动弹浏览器，可传 `--no-browser` 或设置 `FIN_NO_BROWSER=1`。
 
-| 平台与形态 | 发行文件名 | 默认数据目录 |
-| :--- | :--- | :--- |
-| **Windows 安装包** | `JingYuan-Setup-0.1.1.exe` | `%APPDATA%\FinResearch`（覆盖升级自动保留历史对话、自选与研报） |
-| **macOS 安装镜像** | `JingYuan-0.1.1-mac-arm64.dmg`<br>`JingYuan-0.1.1-mac-x64.dmg` | `~/Library/Application Support/FinResearch` |
-
-> **系统首次运行提示**：由于个人开源项目暂未购买商业代码签名证书，Windows 首次打开若出现 SmartScreen 提示，点击 **「更多信息」→「仍要运行」** 即可；macOS 若提示无法验证开发者，可在终端执行 `xattr -cr /Applications/JingYuan.app` 后正常打开。
-
-### 形态三：自部署同源网页版（Docker / 原生命令行）
+### 形态二：自部署同源网页版（Docker / 原生命令行）
 支持部署在个人电脑、家庭 NAS 或云服务器，通过浏览器访问完整工作台（详见下方命令行指南）。
 
 ---
@@ -195,10 +189,10 @@ pnpm --dir fronted dev
 VITE_API_BASE=http://127.0.0.1:8000 pnpm --dir fronted dev
 ```
 
-### 4. 命令行运行测试、静态检查与桌面重打包
+### 4. 命令行运行测试、静态检查与便携包重打包
 
 ```bash
-# 运行后端全量自动化回归测试（365 项，含架构防腐边界与数值核验红队测试）
+# 运行后端全量自动化回归测试（374 项，含架构防腐边界、稳定性与数值核验红队测试）
 uv run --project backend --locked --extra dev python -m pytest -q backend/tests
 
 # 运行前端 TypeScript 严格类型检查与生产构建
@@ -206,12 +200,12 @@ pnpm --dir fronted typecheck
 pnpm --dir fronted build
 ```
 
-在 Windows 环境下从源码一键构建全部三种桌面包（`Setup.exe`、`Portable.exe`、`portable.zip` + 独立进程冒烟核验）：
+在 Windows 环境下从源码一键构建纯 PyInstaller 标准安装包 + 绿色便携包（`JingYuan-Setup-<version>.exe` + `JingYuan-<version>-win-x64-portable.zip` + 独立进程冒烟核验，需本机已装 Inno Setup 6）：
 ```powershell
-# 双击或命令行执行根目录脚本（产物输出至 fronted/release/）
+# 双击或命令行执行根目录脚本（产物输出至 release/）
 .\build_release.bat
 # 或指定自定义输出目录：
-powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1 -OutputDir fronted/release/v0.1.1
+powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1 -OutputDir release/v0.1.1
 ```
 
 ### 5. 常用环境变量速查表
@@ -233,12 +227,12 @@ powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1 -OutputDir fr
 
 ```text
 Financial-AI-Agent-Platform-/
-├── fronted/                      # React 18 + TypeScript + Vite 6 + Tailwind v4 + Electron 42 工作台
-│   ├── electron/                 # 桌面主进程、单实例锁、系统托盘驻留与后端 sidecar 生命周期守护
+├── fronted/                      # React 18 + TypeScript + Vite 6 + Tailwind v4 前端工作台
 │   └── src/app/                  # 六大业务视图、K线/技术/量能图表、SSE 原子重放与增量分词流引擎
 ├── backend/
-│   ├── run_server.py             # Electron 桌面端无窗口 sidecar 入口（原子端口握手 + 父进程看门狗）
+│   ├── run_server.py             # PyInstaller 独立便携版入口（单实例检测 + 端口握手 + 自动打开系统浏览器）
 │   ├── run_web.py                # 自部署同源 Web 独立服务入口
+│   ├── packaging/finresearch.spec# PyInstaller 打包配置（内置前端 dist 与全部运行依赖）
 │   └── src/finresearch/
 │       ├── engine/               # 智能体防腐层（唯一允许引用 LangChain / LangGraph / DeepAgents 的边界）
 │       ├── core/                 # 纯 Python 核心域：上下文治理、NumberEvidence 数值守卫、合规闸、混合 RAG、盘后调度
@@ -246,13 +240,13 @@ Financial-AI-Agent-Platform-/
 │       ├── tools/                # 确定性 A 股行情（多源自动降级）、财报兜底、250日风险统计、引文核验、多格式导出
 │       ├── api/                  # FastAPI 路由、SSE 协议、Web 签名鉴权与 MCP 客户端管理
 │       └── db/                   # SQLite WAL 异步持久化与幂等结构迁移
-├── scripts/                      # Web 启动脚本、Windows 自动化打包脚本与 sidecar 独立冒烟探针
+├── scripts/                      # Web 启动脚本、Windows PyInstaller 自动化打包脚本与独立进程冒烟探针
 ├── Dockerfile & docker-compose.yml
-└── .github/workflows/release.yml # Win + Mac (arm64/x64) + GHCR Web 镜像自动化构建与发布流水线
+└── .github/workflows/release.yml # Win + Mac (arm64/x64) 纯 PyInstaller 便携包 + GHCR Web 镜像发布流水线
 ```
 
 ### 数据流与隐私保护
-- **默认完全本地落盘**：会话、研报、自选、知识库切片与配置默认保存在本地设备或自建卷（Windows 安装版为 `%APPDATA%\FinResearch`，便携版为同级 `portable-data\`，macOS 为 `~/Library/Application Support/FinResearch`，Linux 为 `~/.local/share/FinResearch`）。备份前请先完全退出应用再复制目录。
+- **默认完全本地落盘**：会话、研报、自选、知识库切片与配置默认保存在本地设备或自建卷（便携版为同级 `portable-data\`，非便携 Windows 为 `%APPDATA%\FinResearch`，macOS 为 `~/Library/Application Support/FinResearch`，Linux 为 `~/.local/share/FinResearch`）。备份前请先完全退出应用再复制目录。
 - **密钥全链路加密脱敏**：API Key、Webhook 密钥与 SMTP 密码在落盘前均经 Windows 原生 DPAPI 或持久 Fernet 密钥加密，API 响应与日志全程掩码显示（`••••••••`）。
 - **出网与子进程纵深防御**：`net_guard` 统一拦截云元数据网段（`169.254.0.0/16`、`100.100.100.200`）、IPv4-mapped IPv6 绕过与内网探测；外部上传文档均在无网受限子进程（`isolated_worker`）内解析。
 

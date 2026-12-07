@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
-    name: Desktop ${{ matrix.os }} ${{ matrix.arch }}
+  bundle:
+    name: PyInstaller ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -22,8 +22,9 @@ jobs:
             arch: arm64
           - os: macos-15-intel
             arch: x64
+          - os: ubuntu-24.04
+            arch: x64
     env:
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
       CI: "true"
     steps:
       - uses: actions/checkout@v4
@@ -40,37 +41,54 @@ jobs:
       - name: Backend regression and evaluation
         shell: bash
         run: uv run --project backend --locked --extra dev python -m pytest -q backend/tests
-      - name: Windows installer, portable EXE and ZIP
+      - name: Windows PyInstaller installer + portable ZIP
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/build_windows.ps1 -OutputDir "$env:RUNNER_TEMP/release" -BuildRoot "$env:RUNNER_TEMP/jingyuan-build"
-      - name: macOS package and portable ZIP
+      - name: macOS PyInstaller .app portable ZIP
         if: runner.os == 'macOS'
         shell: bash
         env:
           JINGYUAN_ARCH: ${{ matrix.arch }}
         run: |
+          version="$(node -p "require('./fronted/package.json').version")"
           pnpm --dir fronted install --frozen-lockfile --ignore-scripts
           pnpm --dir fronted typecheck
           pnpm --dir fronted build
-          uv run --project backend --locked python scripts/generate_icons.py
           export JINGYUAN_FRONTEND_DIST="$PWD/fronted/dist"
           uv run --project backend --locked --extra packaging pyinstaller backend/packaging/finresearch.spec --noconfirm --distpath "$RUNNER_TEMP/python-dist" --workpath "$RUNNER_TEMP/pyinstaller"
-          find "$RUNNER_TEMP/python-dist/FinResearch" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -exec codesign --force --sign - {} +
-          codesign --force --sign - "$RUNNER_TEMP/python-dist/FinResearch/FinResearch"
-          uv run --project backend --locked python scripts/smoke_sidecar.py "$RUNNER_TEMP/python-dist/FinResearch/FinResearch"
-          node scripts/package_desktop.cjs mac "$JINGYUAN_ARCH" "$RUNNER_TEMP/python-dist/FinResearch" "$RUNNER_TEMP/release"
-          touch "$RUNNER_TEMP/.portable"
-          archive="$(find "$RUNNER_TEMP/release" -maxdepth 1 -name '*.zip' -print -quit)"
-          test -f "$archive"
-          python3 -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1], 'a'); z.write(sys.argv[2], '.portable'); z.close()" "$archive" "$RUNNER_TEMP/.portable"
+          APP_BUNDLE="$RUNNER_TEMP/python-dist/JingYuan.app"
+          test -d "$APP_BUNDLE"
+          codesign --force --deep --sign - "$APP_BUNDLE"
+          uv run --project backend --locked python scripts/smoke_sidecar.py "$APP_BUNDLE/Contents/MacOS/JingYuan"
+          STAGE="$RUNNER_TEMP/mac-stage/JingYuan"
+          mkdir -p "$STAGE" "$RUNNER_TEMP/release"
+          mv "$APP_BUNDLE" "$STAGE/JingYuan.app"
+          touch "$STAGE/.portable"
+          (cd "$RUNNER_TEMP/mac-stage" && zip -r -y "$RUNNER_TEMP/release/JingYuan-${version}-mac-${JINGYUAN_ARCH}-portable.zip" JingYuan)
+      - name: Linux PyInstaller portable tarball
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          JINGYUAN_ARCH: ${{ matrix.arch }}
+        run: |
+          version="$(node -p "require('./fronted/package.json').version")"
+          pnpm --dir fronted install --frozen-lockfile --ignore-scripts
+          pnpm --dir fronted typecheck
+          pnpm --dir fronted build
+          export JINGYUAN_FRONTEND_DIST="$PWD/fronted/dist"
+          uv run --project backend --locked --extra packaging pyinstaller backend/packaging/finresearch.spec --noconfirm --distpath "$RUNNER_TEMP/python-dist" --workpath "$RUNNER_TEMP/pyinstaller"
+          uv run --project backend --locked python scripts/smoke_sidecar.py "$RUNNER_TEMP/python-dist/JingYuan/JingYuan"
+          touch "$RUNNER_TEMP/python-dist/JingYuan/.portable"
+          mkdir -p "$RUNNER_TEMP/release"
+          tar -C "$RUNNER_TEMP/python-dist" -czf "$RUNNER_TEMP/release/JingYuan-${version}-linux-${JINGYUAN_ARCH}-portable.tar.gz" JingYuan
       - uses: actions/upload-artifact@v4
         with:
           name: jingyuan-${{ matrix.os }}-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/release/*.exe
             ${{ runner.temp }}/release/*.zip
-            ${{ runner.temp }}/release/*.dmg
+            ${{ runner.temp }}/release/*.tar.gz
           if-no-files-found: error
 
   web:
@@ -88,7 +106,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop, web]
+    needs: [bundle, web]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -104,7 +122,7 @@ jobs:
         run: |
           version="$(node -p "require('./fronted/package.json').version")"
           test "$GITHUB_REF_NAME" = "v$version"
-          (cd release-files && sha256sum *.exe *.dmg *.zip > SHA256SUMS.txt)
+          (cd release-files && sha256sum *.exe *.zip *.tar.gz > SHA256SUMS.txt)
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/jingyuan-web" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3

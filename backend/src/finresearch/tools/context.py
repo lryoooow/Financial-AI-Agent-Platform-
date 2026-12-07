@@ -284,7 +284,7 @@ def record_diag(diag: dict) -> None:
 
 def recent_diagnostics(limit: int = 20, kind: Optional[str] = None, obj_id: Optional[str] = None) -> List[dict]:
     with _LOCK:
-        items = list(_DIAG[-limit:])
+        items = [dict(d) for d in _DIAG[-limit:]]
     if kind:
         items = [d for d in items if d.get("kind") == kind]
     if obj_id:
@@ -511,10 +511,11 @@ def finalize_diag(diag: dict, duration_ms: int, *, error: str = "", note: str = 
     diag 是环形缓冲里的同一个对象，就地更新即可——早期实现在装配时记一条、
     调用返回后又 record 一条，一份报告写 9 条诊断，把 60 条的缓冲冲掉大半。
     """
-    diag["duration_ms"] = duration_ms
-    diag["ok"] = not error
-    if error:
-        diag["error"] = error
-    if note:
-        diag["note"] = note
+    with _LOCK:
+        diag["duration_ms"] = duration_ms
+        diag["ok"] = not error
+        if error:
+            diag["error"] = error
+        if note:
+            diag["note"] = note
     return diag

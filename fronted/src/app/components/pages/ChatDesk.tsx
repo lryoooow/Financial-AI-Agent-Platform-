@@ -170,8 +170,11 @@ export function ChatDesk({
     }
   }
 
+  const listSeqRef = useRef(0);
   async function refreshList(archived = showArchived) {
+    const seq = ++listSeqRef.current;
     const r = await api.chatConversations(archived);
+    if (listSeqRef.current !== seq) return;
     setConversations(r.conversations);
   }
 
@@ -325,6 +328,7 @@ export function ChatDesk({
       if (!conv) {
         const created = await api.createChatConversation(text.slice(0, 36) || "图片对话", llm);
         conv = created.conversation;
+        activeConvIdRef.current = conv.id;
         setCurrent(conv);
         setConversations((prev) => [conv!, ...prev]);
       }
@@ -447,6 +451,7 @@ export function ChatDesk({
       document.removeEventListener("visibilitychange", onVisible);
       if (stopRef.current === ac) stopRef.current = null;
       sendingRef.current = false;
+      setStreamingId(null);
       setLoading(false);
       setStage("");
       setChatTools([]);
@@ -463,6 +468,7 @@ export function ChatDesk({
     const conversationId = current.id;
     const isStale = () => activeConvIdRef.current !== conversationId;
     const controller = new AbortController();
+    let streamFailed = false;
     stopRef.current = controller;
     sendingRef.current = true;
     stickToBottomRef.current = true;
@@ -586,6 +592,7 @@ export function ChatDesk({
           setStreamingId(null);
         },
         onError: (msg) => {
+          streamFailed = true;
           if (isStale()) return;
           setError(msg);
           if (assistantId) {
@@ -594,8 +601,10 @@ export function ChatDesk({
           setStreamingId(null);
         },
       });
-      markApprovalStatus(action === "reject" ? "rejected" : "approved");
-      if (action === "reject" && !isStale()) {
+      if (!streamFailed) {
+        markApprovalStatus(action === "reject" ? "rejected" : "approved");
+      }
+      if (!streamFailed && action === "reject" && !isStale()) {
         api.chatConversation(conversationId)
           .then((r) => {
             if (!isStale()) {
@@ -636,6 +645,7 @@ export function ChatDesk({
       if (thinkTimer !== null) window.clearInterval(thinkTimer);
       if (stopRef.current === controller) stopRef.current = null;
       sendingRef.current = false;
+      setStreamingId(null);
       setLoading(false);
       setStage("");
       setChatTools([]);
@@ -759,7 +769,7 @@ export function ChatDesk({
             const el = e.currentTarget;
             stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
           }}
-          className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-4"
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-5"
         >
           {!messages.length && !loading && !showArchived && (
             <div className="h-full grid place-items-center">
@@ -801,6 +811,8 @@ export function ChatDesk({
             </div>
           )}
 
+          {(messages.length > 0 || (loading && !streamingId)) && (
+          <div className="mx-auto w-full max-w-[860px] space-y-4">
           {messages.map((m) => {
             if (m.kind === "research" && m.research) {
               return (
@@ -815,6 +827,7 @@ export function ChatDesk({
                       initialReportId={m.research.report_id}
                       initialError={m.research.error}
                       onDone={onReportGenerated}
+                      onGoSettings={onGoSettings}
                     />
                   </div>
                 </div>
@@ -829,10 +842,10 @@ export function ChatDesk({
                     <Bot className="size-4" />
                   </div>
                 )}
-                <div className={`max-w-[78%] rounded-xl px-4 py-3 text-sm leading-relaxed shadow-[var(--shadow-card)] ${
+                <div className={`min-w-0 rounded-xl text-sm leading-relaxed shadow-[var(--shadow-card)] ${
                   m.role === "user"
-                    ? "border border-gold/30 bg-[var(--gold-muted)] text-foreground"
-                    : "border border-border/70 bg-card text-foreground/95"
+                    ? "max-w-[78%] border border-gold/30 bg-[var(--gold-muted)] px-4 py-3 text-foreground"
+                    : "flex-1 border border-border/70 bg-card px-5 py-3.5 text-foreground/95"
                 }`}>
                   {m.role === "assistant" ? (
                     <>
@@ -927,18 +940,26 @@ export function ChatDesk({
               {stage || "正在准备"}
             </div>
           )}
+          </div>
+          )}
         </div>
 
         {notice && (
-          <div className="px-4 py-1.5 border-t border-border text-[11px] text-muted-foreground flex items-center gap-2">
-            <Layers className="size-3.5 text-gold shrink-0" />
-            <span className="flex-1">{notice}</span>
-            <button onClick={() => setNotice("")} className="hover:text-foreground"><X className="size-3" /></button>
+          <div className="px-5 py-1.5 border-t border-border text-[11px] text-muted-foreground">
+            <div className="mx-auto w-full max-w-[860px] flex items-center gap-2">
+              <Layers className="size-3.5 text-gold shrink-0" />
+              <span className="flex-1">{notice}</span>
+              <button onClick={() => setNotice("")} className="hover:text-foreground"><X className="size-3" /></button>
+            </div>
           </div>
         )}
-        {error && <div className="px-4 py-2 border-t border-border text-xs text-destructive">{error}</div>}
-        <div className="p-3 border-t border-border">
-          <div className="rounded-xl border border-border bg-input p-2">
+        {error && (
+          <div className="px-5 py-2 border-t border-border text-xs text-destructive">
+            <div className="mx-auto w-full max-w-[860px]">{error}</div>
+          </div>
+        )}
+        <div className="px-5 py-3 border-t border-border">
+          <div className="mx-auto w-full max-w-[860px] rounded-xl border border-border bg-input p-2">
             {/* 待发送图片预览条 */}
             {pendingImages.length > 0 && (
               <div className="flex flex-wrap gap-2 mb-2 pb-2 border-b border-border/50">

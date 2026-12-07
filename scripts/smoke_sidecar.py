@@ -15,11 +15,13 @@ def smoke(executable: Path) -> None:
         profile = Path(root)
         env = {
             **os.environ, "FINRESEARCH_DATA_DIR": root, "FINRESEARCH_KNOWLEDGE_DB": str(profile / "knowledge.db"),
-            "DATABASE_URL": "", "FIN_ACCESS_TOKEN": "", "FIN_WEB": "0", "FRONTEND_DIST": "",
+            "DATABASE_URL": "", "FIN_ACCESS_TOKEN": "", "FIN_WEB": "0", "FRONTEND_DIST": "", "FIN_NO_BROWSER": "1",
             "LLM_API_KEY": "", "TUSHARE_TOKEN": "", "SERPER_API_KEY": "", "ENABLE_SERPER_SEARCH": "false",
         }
-        process = subprocess.Popen([str(executable.resolve())], cwd=root, env=env, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stdio_log = profile / "stdio.log"
+        stdio_fh = stdio_log.open("wb")
+        process = subprocess.Popen([str(executable.resolve())], cwd=root, env=env, stdout=stdio_fh,
+                                   stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         origin = ""
 
         def request(path, body=None, headers=None):
@@ -42,9 +44,20 @@ def smoke(executable: Path) -> None:
             else:
                 raise RuntimeError("Packaged sidecar health check timed out.")
             if process.poll() is not None:
+                stdio_fh.flush()
                 log = profile / "backend-sidecar.log"
-                raise RuntimeError(log.read_text(encoding="utf-8", errors="replace")[-4000:] if log.exists() else "Packaged sidecar exited.")
-            assert health["version"] == "0.1.1"
+                parts = [f"Packaged sidecar exited with code {process.returncode}."]
+                if log.exists():
+                    txt = log.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
+                    if txt:
+                        parts.append(f"--- backend-sidecar.log ---\n{txt}")
+                if stdio_log.exists():
+                    txt = stdio_log.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
+                    if txt:
+                        parts.append(f"--- stdio.log ---\n{txt}")
+                raise RuntimeError("\n".join(parts))
+            pkg_version = json.loads((Path(__file__).resolve().parents[1] / "fronted" / "package.json").read_text(encoding="utf-8"))["version"]
+            assert health["version"] == pkg_version, f"expected {pkg_version}, got {health.get('version')}"
             assert b"/assets/" in request("/")
             assert json.loads(request("/api/watchlist"))["groups"][0]["name"] == "核心自选"
             boundary = "JingYuanSmokeMultipart"
@@ -64,6 +77,10 @@ def smoke(executable: Path) -> None:
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     process.terminate()
                     process.wait(timeout=5)
+            try:
+                stdio_fh.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

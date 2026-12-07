@@ -45,13 +45,37 @@ function cite(children: ReactNode, citations: Citation[]): ReactNode {
   });
 }
 
-export function StructuredText({ content, className = "", streaming = false, citations = [] }: {
-  content: string; className?: string; streaming?: boolean; citations?: Citation[];
+export function StructuredText({
+  content,
+  className = "",
+  streaming = false,
+  citations = [],
+  startFromZero = false,
+  sourceComplete,
+  onRevealComplete,
+}: {
+  content: string;
+  className?: string;
+  streaming?: boolean;
+  citations?: Citation[];
+  startFromZero?: boolean;
+  sourceComplete?: boolean;
+  onRevealComplete?: () => void;
 }) {
-  const visible = useStreamingText(content, streaming);
+  const visible = useStreamingText(content, streaming, {
+    startFromZero,
+    sourceComplete,
+    onComplete: onRevealComplete,
+  });
+  const showCursor = streaming && !(sourceComplete && visible === content);
   return (
-    <div className={"workbench-copy break-words space-y-2 " + className + (streaming ? " stream-tail" : "")}>
+    <div className={"workbench-copy break-words space-y-2 " + className + (showCursor ? " stream-tail" : "")}>
       <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
+        h1: ({ children }) => <h1 className="mt-3 first:mt-0 text-base font-semibold text-foreground">{cite(children, citations)}</h1>,
+        h2: ({ children }) => <h2 className="mt-3 first:mt-0 text-[15px] font-semibold text-foreground">{cite(children, citations)}</h2>,
+        h3: ({ children }) => <h3 className="mt-2.5 first:mt-0 text-sm font-semibold text-foreground">{cite(children, citations)}</h3>,
+        h4: ({ children }) => <h4 className="mt-2 first:mt-0 text-sm font-medium text-foreground/95">{cite(children, citations)}</h4>,
+        hr: () => <hr className="my-2 border-border/70" />,
         p: ({ children }) => <p className="whitespace-pre-wrap">{cite(children, citations)}</p>,
         ul: ({ children }) => <ul className="ml-5 list-disc space-y-1">{children}</ul>,
         ol: ({ children }) => <ol className="ml-5 list-decimal space-y-1">{children}</ol>,
@@ -59,8 +83,8 @@ export function StructuredText({ content, className = "", streaming = false, cit
         img: () => null,
         a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer" className="text-gold underline">{children}</a>,
         table: ({ children }) => <div role="region" aria-label="数据表格" tabIndex={0} className="table-scroll-region rounded-lg border border-border"><table className="financial-table text-sm">{children}</table></div>,
-        pre: ({ children }) => <pre className="overflow-x-auto rounded bg-secondary p-2">{children}</pre>,
-        code: ({ children }) => <code className="font-mono">{children}</code>,
+        pre: ({ children }) => <pre className="max-w-full overflow-x-auto rounded bg-secondary p-2">{children}</pre>,
+        code: ({ children }) => <code className="font-mono break-all">{children}</code>,
       }}>{visible}</Markdown>
     </div>
   );

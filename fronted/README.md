@@ -1,6 +1,6 @@
-# 景渊 JingYuan · 前端与桌面端工作台
+# 景渊 JingYuan · 前端工作台
 
-本目录包含景渊（JingYuan `v0.1.1`）的前端 Web 界面（React 18 + TypeScript + Vite 6 + Tailwind CSS v4）与 Electron 桌面端外壳。
+本目录包含景渊（JingYuan `v0.1.1`）的前端 Web 界面（React 18 + TypeScript + Vite 6 + Tailwind CSS v4）。构建产物 `dist/` 由后端同源托管，并打包进 PyInstaller 便携版与 Docker 镜像。
 
 ## 常用开发命令
 

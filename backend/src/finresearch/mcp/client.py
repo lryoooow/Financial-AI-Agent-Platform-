@@ -31,6 +31,13 @@ class StdioMCPClient:
         }
         self.env = {**{k: v for k, v in os.environ.items() if k.upper() in _PASSTHROUGH}, **safe_user_env}
         self._slots = asyncio.Semaphore(max_concurrency)
+        self._sessions: set[_Session] = set()
+
+    async def close(self) -> None:
+        sessions = list(self._sessions)
+        self._sessions.clear()
+        for session in sessions:
+            await asyncio.to_thread(session.close)
 
     async def list_tools(self, timeout: float = 10) -> dict:
         return await self._request("tools/list", {}, timeout)
@@ -40,12 +47,13 @@ class StdioMCPClient:
 
     async def _request(self, method: str, params: dict, timeout: float) -> dict:
         async with self._slots:
-            session = _Session(self.command, self.env)
+            session = await asyncio.to_thread(_Session, self.command, self.env)
+            self._sessions.add(session)
             try:
                 async with asyncio.timeout(timeout):
                     initialized = await session.ask(1, "initialize", {
                         "protocolVersion": "2024-11-05", "capabilities": {},
-                        "clientInfo": {"name": "JingYuan", "version": "2.0"},
+                        "clientInfo": {"name": "JingYuan", "version": "0.1.1"},
                     })
                     if "error" in initialized:
                         raise ValueError("MCP 服务器初始化失败。")
@@ -53,8 +61,12 @@ class StdioMCPClient:
                     response = await session.ask(2, method, params)
                     if "error" in response:
                         return {"error": "MCP 工具返回错误。"}
-                    return response.get("result") or {}
+                    result = response.get("result")
+                    if result is None:
+                        return {}
+                    return result if isinstance(result, dict) else {"content": result}
             finally:
+                self._sessions.discard(session)
                 await asyncio.to_thread(session.close)
 
 
@@ -144,11 +156,21 @@ class _Session:
         if self.process.poll() is None:
             try:
                 if os.name == "nt":
-                    self.process.kill()
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.process.pid)],
+                        timeout=5, check=False,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    if self.process.poll() is None:
+                        self.process.kill()
                 else:
                     os.killpg(self.process.pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
+            except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+                try:
+                    self.process.kill()
+                except OSError:
+                    pass
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:

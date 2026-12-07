@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import socket
 from typing import Any
@@ -288,13 +289,67 @@ def _attach_safe_backends(client: Any, wrapper_cls: type, *, allow_private_local
             )
 
 
+def _attach_request_guard(client: Any, *, allow_private_local: bool, self_port: int | None) -> None:
+    """Validate target URLs routed through HTTP(S)_PROXY mounts before dispatch (direct transports pin at connect_tcp)."""
+    if getattr(client, "_finresearch_request_guard_attached", False):
+        return
+    if not getattr(client, "_mounts", None):
+        client._finresearch_request_guard_attached = True
+        return
+
+    def _uses_proxy(request: httpx.Request) -> bool:
+        try:
+            return client._transport_for_url(request.url) is not client._transport
+        except Exception:  # noqa: BLE001
+            return True
+
+    is_async_client = inspect.iscoroutinefunction(getattr(client, "send", None))
+    if is_async_client:
+        async def _check_async(request: Any) -> None:
+            if not _uses_proxy(request):
+                return
+            try:
+                await asyncio.to_thread(
+                    validate_outbound_url,
+                    str(request.url),
+                    allow_private_local=allow_private_local,
+                    self_port=self_port,
+                )
+            except ValueError as exc:
+                raise httpx.ConnectError(str(exc), request=request) from exc
+
+        hooks = list(client.event_hooks.get("request") or [])
+        hooks.insert(0, _check_async)
+        client.event_hooks["request"] = hooks
+    else:
+        def _check_sync(request: Any) -> None:
+            if not _uses_proxy(request):
+                return
+            try:
+                validate_outbound_url(
+                    str(request.url),
+                    allow_private_local=allow_private_local,
+                    self_port=self_port,
+                )
+            except ValueError as exc:
+                raise httpx.ConnectError(str(exc), request=request) from exc
+
+        hooks = list(client.event_hooks.get("request") or [])
+        hooks.insert(0, _check_sync)
+        client.event_hooks["request"] = hooks
+
+    client._finresearch_request_guard_attached = True
+
+
 def secure_httpx_client(
     client: Any, *, allow_private_local: bool, self_port: int | None = None
 ) -> Any:
     if client is None:
         return None
-    wrapper_cls = _PinnedSafeAsyncBackend if isinstance(client, httpx.AsyncClient) else _PinnedSafeSyncBackend
+    is_async_client = inspect.iscoroutinefunction(getattr(client, "send", None))
+    wrapper_cls = _PinnedSafeAsyncBackend if is_async_client else _PinnedSafeSyncBackend
     _attach_safe_backends(client, wrapper_cls, allow_private_local=allow_private_local, self_port=self_port)
+    _attach_request_guard(client, allow_private_local=allow_private_local, self_port=self_port)
     return client
 
 

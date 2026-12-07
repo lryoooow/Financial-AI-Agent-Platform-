@@ -45,7 +45,12 @@ from ..engine.turn_context import TurnToolState, bind_turn_state
 from ..engine.flows import PRESET_FLOWS, run_chat_flow, run_recap_research, symbols_from_query
 from ..engine.orchestrator import consume_approval, new_approval, prepare_research
 from .. import __version__
-from ..core.report_ledger import capture_report_snapshot, read_report_ledger
+from ..core.report_ledger import (
+    build_base_report_snapshot,
+    capture_report_snapshot,
+    enrich_report_snapshot,
+    read_report_ledger,
+)
 from ..core.guardrails.compliance import requests_protected_prompt, sanitize_reasoning
 from ..core.guardrails.net_guard import resolve_and_validate_ips, validate_outbound_url
 from ..core.guardrails.number_evidence import NumberEvidence, metric_values
@@ -198,6 +203,14 @@ class _ResearchRuntime:
             self._merge_idx[("summary_token", "")] = len(self.history)
             self.history.append(merged)
             return
+        if kind == "scaffold":
+            idx = self._merge_idx.get(("scaffold", ""))
+            if idx is not None and idx < len(self.history):
+                self.history[idx] = frame
+                return
+            self._merge_idx[("scaffold", "")] = len(self.history)
+            self.history.append(frame)
+            return
         if kind == "report_thinking":
             idx = self._merge_idx.get(("report_thinking", ""))
             if idx is not None and idx < len(self.history):
@@ -242,6 +255,14 @@ _REPLAY_END_FRAME = sse.sse({"type": "replay_end"})
 
 
 _RESEARCH_RUNS: dict[str, _ResearchRuntime] = {}
+
+
+def active_research_count() -> int:
+    """当前仍在执行中的深度研究任务数（供桌面端关窗保护确认使用）。"""
+    return sum(
+        1 for run in list(_RESEARCH_RUNS.values())
+        if not run.terminal and run.task is not None and not run.task.done()
+    )
 
 
 async def close_research_runtimes() -> None:
@@ -1905,6 +1926,7 @@ async def _send_chat_message(conversation_id: str, req: ChatSendRequest, request
                     kb_service.CURRENT_USER_TEXT.reset(_ut_token)
                 except Exception:  # noqa: BLE001
                     pass
+                persist_failed = False
                 try:
                     final_text = reply_text
                     was_aborted = interrupted or (not completed and not failed_note)
@@ -1918,7 +1940,8 @@ async def _send_chat_message(conversation_id: str, req: ChatSendRequest, request
                                 status = "aborted" if was_aborted else ("failed" if failed_note else "completed")
                                 final_meta, final_messages, assistant_msg = await _persist_reply(final_text, status)
                         except Exception:  # noqa: BLE001
-                            logger.warning("中断/收尾落库失败 conv=%s", conv_id)
+                            logger.warning("中断/收尾落库失败 conv=%s", conv_id, exc_info=True)
+                            persist_failed = True
                             final_meta, final_messages, assistant_msg = None, [], None
                     else:
                         final_meta, final_messages, assistant_msg = None, [], None
@@ -1927,13 +1950,19 @@ async def _send_chat_message(conversation_id: str, req: ChatSendRequest, request
                         lock_held_by_this_turn = False
                         chat_lock.release()
             if completed and not interrupted:
-                yield sse.sse({
-                    "type": "done",
-                    "conversation": final_meta,
-                    "messages": final_messages,
-                    "reply": assistant_msg,
-                    "channel": "deltachannel",
-                })
+                if persist_failed:
+                    yield sse.sse({
+                        "type": "error",
+                        "error": "回复已生成，但本机数据库保存失败，请检查磁盘空间后重试。",
+                    })
+                else:
+                    yield sse.sse({
+                        "type": "done",
+                        "conversation": final_meta,
+                        "messages": final_messages,
+                        "reply": assistant_msg,
+                        "channel": "deltachannel",
+                    })
 
         lock_transferred = True
         return StreamingResponse(
@@ -1980,6 +2009,7 @@ class ResearchRequest(BaseModel):
     code: str = Field(default="", max_length=80)
     template: str = "equity_deep"
     query: Optional[str] = Field(default=None, max_length=2000)
+    focus_stock: Optional[str] = Field(default=None, max_length=80)
     llm: Optional[dict] = None  # {base_url, api_key, model}：前端所选模型
     # v1.8.0：研究嵌入对话 —— 带会话 id 时把「研究请求 + 研究卡片」两条消息写进该会话
     conversation_id: Optional[str] = None
@@ -2071,6 +2101,7 @@ def _research_task_meta(t: ResearchTask, name: Optional[str] = None) -> dict:
         "id": t.id,
         "code": t.code,
         "name": resolved_name,
+        "focus_stock": getattr(t, "focus_stock", None),
         "template": t.template,
         "query": t.query,
         "status": t.status,        # pending/running/done/error
@@ -2225,6 +2256,28 @@ async def shutdown_backend(request: Request) -> dict:
     return {"ok": False, "note": "server handle unavailable（源码直跑模式）"}
 
 
+@router.post("/window/focus")
+async def focus_desktop_window(request: Request) -> dict:
+    """单实例唤起：第二次双击启动时请求已运行实例恢复并聚焦主窗口。"""
+    if settings.fin_web:
+        raise HTTPException(403, "forbidden")
+    expected = _shutdown_token()
+    import secrets as _secrets
+
+    got = request.headers.get("x-shutdown-token", "")
+    if not expected or not _secrets.compare_digest(got, expected):
+        raise HTTPException(403, "forbidden")
+    focus = getattr(request.app.state, "focus_window", None)
+    if callable(focus):
+        try:
+            focused = bool(focus())
+        except Exception:  # noqa: BLE001
+            logger.warning("唤起已有桌面窗口失败", exc_info=True)
+            focused = False
+        return {"ok": True, "focused": focused}
+    return {"ok": True, "focused": False}
+
+
 @router.get("/research/{task_id}")
 async def get_research_task(task_id: str) -> dict:
     """单任务当前状态：阶段、阶段事件流、各阶段耗时、错误、关联报告。"""
@@ -2266,12 +2319,39 @@ async def create_research(req: ResearchRequest) -> dict:
     """创建研究任务；带 conversation_id 时研究以卡片形式嵌入该对话（研究对话融合）。"""
     if req.template not in VALID_TEMPLATES:
         raise HTTPException(400, "未知研究模板。")
-    code, name, candidates = await prepare_research(req.code, req.template, req.name or "")
-    if candidates:
-        raise HTTPException(409, {"message": "需要确认研究标的", "candidates": candidates})
-    if not code:
-        raise HTTPException(422, "未找到有效的研究标的。")
-    req = req.model_copy(update={"code": code, "name": name})
+    focus_raw = (req.focus_stock or "").strip()
+    if req.template == "industry" and focus_raw:
+        # 行业研究允许同时指定个股，或仅输入个股名称/代码直达完整「个股深度」分析
+        from ..engine.router import resolve_stock_target
+
+        stock_cands = await asyncio.to_thread(resolve_stock_target, focus_raw)
+        if len(stock_cands) > 1:
+            raise HTTPException(409, {"message": "需要确认指定个股", "candidates": stock_cands})
+        if not stock_cands:
+            raise HTTPException(422, f"未匹配到真实 A 股标的：{focus_raw}")
+        stock_code = stock_cands[0]["code"]
+        stock_name = stock_cands[0]["name"]
+        ind_code = req.code.strip()
+        if not ind_code:
+            req = req.model_copy(update={
+                "template": "equity_deep",
+                "code": stock_code,
+                "name": stock_name,
+                "focus_stock": None,
+            })
+        else:
+            req = req.model_copy(update={
+                "code": ind_code,
+                "name": req.name or f"{ind_code} · {stock_name}",
+                "focus_stock": stock_code,
+            })
+    else:
+        code, name, candidates = await prepare_research(req.code, req.template, req.name or "")
+        if candidates:
+            raise HTTPException(409, {"message": "需要确认研究标的", "candidates": candidates})
+        if not code:
+            raise HTTPException(422, "未找到有效的研究标的。")
+        req = req.model_copy(update={"code": code, "name": name, "focus_stock": None})
     conv_id = (req.conversation_id or "").strip()
     if conv_id:
         # 先校验会话再建任务：会话不存在/已归档/正在生成回复时不留下孤儿任务
@@ -2357,12 +2437,20 @@ async def _create_research_task_locked(req: ResearchRequest) -> dict:
                 # 真正重复的请求可能匹配不到 —— 现在逐条比对所有仍存活的候选。
                 same_request = (
                     _norm_query(existing.query) == _norm_query(req.query)
+                    and (getattr(existing, "focus_stock", None) or "") == (req.focus_stock or "")
                     and _llm_fingerprint(decrypt_config(existing.llm_config)) == _llm_fingerprint(req.llm)
                 )
                 if same_request:
                     if stale:
                         await s.commit()
-                    return {"task_id": existing.id, "reused": True}
+                    return {
+                        "task_id": existing.id,
+                        "reused": True,
+                        "code": existing.code,
+                        "name": existing.name or existing.code,
+                        "template": existing.template,
+                        "focus_stock": getattr(existing, "focus_stock", None),
+                    }
             if stale:
                 await s.commit()
     resolved_llm = await _overlay_current_key(req.llm) if req.llm else None
@@ -2376,6 +2464,7 @@ async def _create_research_task_locked(req: ResearchRequest) -> dict:
                     id=task_id,
                     code=req.code,
                     name=resolved_name[:128] if resolved_name else None,
+                    focus_stock=req.focus_stock[:32] if req.focus_stock else None,
                     template=req.template,
                     query=req.query,
                     status="pending",
@@ -2383,7 +2472,13 @@ async def _create_research_task_locked(req: ResearchRequest) -> dict:
                 )
             )
             await s.commit()
-    return {"task_id": task_id, "name": resolved_name or req.code}
+    return {
+        "task_id": task_id,
+        "code": req.code,
+        "name": resolved_name or req.code,
+        "template": req.template,
+        "focus_stock": req.focus_stock,
+    }
 
 
 async def _run_research_pipeline(
@@ -2424,6 +2519,7 @@ async def _run_research_pipeline(
 
     # 解析任务参数 + LLM 配置（DB 行优先，回退内存）
     code_, tpl_, q_ = code, template, query
+    focus_stock_: str | None = None
     llm_cfg = _TASK_LLM.get(task_id)
     merged_timings: dict = {}
     user_profile: dict = {}
@@ -2447,6 +2543,7 @@ async def _run_research_pipeline(
                 code_ = t.code or code_
                 tpl_ = t.template or tpl_
                 q_ = t.query or q_
+                focus_stock_ = getattr(t, "focus_stock", None) or focus_stock_
                 if t.llm_config is not None:
                     llm_cfg = decrypt_config(t.llm_config)
                 if t.status == "pending":
@@ -2491,12 +2588,19 @@ async def _run_research_pipeline(
     direct = tpl_ == "market_recap" or ((not settings.research_agent_loop or not llm_available(llm_cfg)) and is_direct_target(code_, tpl_))
     app_prefs = await load_app_settings()
     if tpl_ == "market_recap":
-        source = run_recap_research(task_id, set(choose_route(q_ or "", tpl_).blocked_tools))
+        source = run_recap_research(
+            task_id,
+            set(choose_route(q_ or "", tpl_).blocked_tools),
+            llm_config=llm_cfg,
+            query=q_ or "",
+            profile=user_profile,
+        )
     elif direct:
         source = run_research_direct(
             task_id=task_id, code=code_, template=tpl_, query=q_,
             llm_config=llm_cfg, profile=user_profile,
             write_mode=app_prefs.get("research_write_mode"),
+            focus_stock=focus_stock_,
         )
     else:
         agent = build_research_agent(
@@ -2574,8 +2678,8 @@ async def _run_research_pipeline(
             yield await _fail(failure or "未生成报告草稿（数据源可能不可用）")
             return
 
-        # 1) 先落库报告 + 任务 done/report_id（done 必须在落库后发送；若任务中途已被取消或删除则不复活）
-        snapshot = await capture_report_snapshot(code_, draft)
+        # 1) 先以零网络基准快照秒速落库报告 + 任务 done/report_id（done 绝不被外部估值/基准补采阻塞 2~5s）
+        snapshot = build_base_report_snapshot(draft)
         report_id = uuid.uuid4().hex
         aborted_err: Optional[str] = None
         async with session_scope() as s:
@@ -2617,7 +2721,23 @@ async def _run_research_pipeline(
         # 3) done 立即发送（不被后续知识库索引/诊断写入阻塞）
         yield sse.sse({"type": "done", "report_id": report_id, "report": draft})
 
-        # 4) 落库与 done 发送完毕后再异步补齐诊断与知识库索引（有界超时，绝不阻塞前端收口）
+        # 4) 落库与 done 发送完毕后再异步补齐对账快照外部字段、诊断与知识库索引（有界超时，绝不阻塞前端收口）
+        try:
+            enriched = await asyncio.wait_for(
+                enrich_report_snapshot(code_, draft, snapshot),
+                timeout=8.0,
+            )
+            if enriched != snapshot:
+                async with session_scope() as s:
+                    if s is not None:
+                        await s.execute(
+                            update(Report)
+                            .where(Report.id == report_id)
+                            .values(snapshot_json=enriched)
+                        )
+                        await s.commit()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("报告对账快照外部补采跳过：%s", public_failure(e))
         try:
             await asyncio.wait_for(
                 _persist_context_diagnostics(
@@ -3123,6 +3243,15 @@ async def list_models(req: ModelsRequest, request: Request = None) -> dict:
 
         class _PinnedHTTPConn(_hc.HTTPConnection):
             def connect(self):
+                if self._tunnel_host:
+                    resolve_and_validate_ips(
+                        self._tunnel_host,
+                        self._tunnel_port or 80,
+                        allow_private_local=allow_private,
+                        self_port=self_port,
+                    )
+                    super().connect()
+                    return
                 ips = resolve_and_validate_ips(
                     self.host, self.port, allow_private_local=allow_private, self_port=self_port,
                 )
@@ -3130,11 +3259,23 @@ async def list_models(req: ModelsRequest, request: Request = None) -> dict:
 
         class _PinnedHTTPSConn(_hc.HTTPSConnection):
             def connect(self):
+                ctx = getattr(self, "_context", None) or _ssl.create_default_context()
+                if self._tunnel_host:
+                    # 系统代理场景（HTTP CONNECT 隧道）：校验真实目标主机防 SSRF，经代理建立明文隧道后再做目标域名的 TLS 握手
+                    resolve_and_validate_ips(
+                        self._tunnel_host,
+                        self._tunnel_port or 443,
+                        allow_private_local=allow_private,
+                        self_port=self_port,
+                    )
+                    self.sock = _sock.create_connection((self.host, self.port), self.timeout)
+                    self._tunnel()
+                    self.sock = ctx.wrap_socket(self.sock, server_hostname=self._tunnel_host)
+                    return
                 ips = resolve_and_validate_ips(
                     self.host, self.port, allow_private_local=allow_private, self_port=self_port,
                 )
                 raw_sock = _sock.create_connection((ips[0], self.port), self.timeout)
-                ctx = getattr(self, "_context", None) or _ssl.create_default_context()
                 self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
 
         class _PinnedHTTPHandler(_u.HTTPHandler):

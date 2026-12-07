@@ -55,8 +55,15 @@ MARKET_HOSTS = [
     "web.ifzq.gtimg.cn",
     "web.sqt.gtimg.cn",
     "stock.gtimg.cn",
-    # 乐咕乐股（申万行业估值底层源）
+    # 乐咕乐股（申万行业估值备用源）与申万宏源研究（官方直连源）
     "legulegu.com",
+    "www.swsresearch.com",
+    # 同花顺（行业涨跌广度与资金流直连源）
+    "q.10jqka.com.cn",
+    "data.10jqka.com.cn",
+    # 上交所 / 深交所（官方日成交额统计源）
+    "query.sse.com.cn",
+    "www.szse.cn",
 ]
 
 # 诊断环形缓冲（进程内单例，家用单进程足够）
@@ -135,17 +142,24 @@ def configure_market_network() -> dict:
             except Exception:  # noqa: BLE001
                 pass
 
+        existing = ",".join([os.environ.get("NO_PROXY", ""), os.environ.get("no_proxy", "")])
+        parts = [h.strip() for h in existing.split(",") if h.strip()]
+        parts = [h[2:] if h.startswith("*.") else h for h in parts]
+        # 始终确保本机回环地址绕过系统代理，避免健康检查、单实例聚焦与本地 API 被代理拦截
+        for loopback in ("127.0.0.1", "localhost", "::1"):
+            if loopback not in parts:
+                parts.append(loopback)
         if settings.market_bypass_proxy:
-            existing = ",".join([os.environ.get("NO_PROXY", ""), os.environ.get("no_proxy", "")])
-            parts = [h.strip() for h in existing.split(",") if h.strip()]
-            parts = [h[2:] if h.startswith("*.") else h for h in parts]
             parts += [h for h in MARKET_HOSTS if h not in parts]
             val = ",".join(dict.fromkeys(parts))  # 去重保序
             os.environ["NO_PROXY"] = val
             os.environ["no_proxy"] = val
             summary["no_proxy"] = val
         else:
-            summary["no_proxy"] = "(bypass disabled)"
+            val = ",".join(dict.fromkeys(parts))
+            os.environ["NO_PROXY"] = val
+            os.environ["no_proxy"] = val
+            summary["no_proxy"] = "(bypass disabled; loopback excluded)"
 
         if settings.market_proxy:
             os.environ["HTTP_PROXY"] = settings.market_proxy
@@ -446,6 +460,65 @@ def sina_realtime(code: str, *, index: bool = False) -> dict:
     }
 
 
+def sina_bid_ask(code: str) -> dict:
+    """Sina hq.sinajs.cn 免费直连五档盘口（买一~买五、卖一~卖五）。"""
+    raw = normalize_ticker(code)
+    sym = _sina_symbol(raw)
+    import urllib.request as _u
+
+    req = _u.Request(
+        f"http://hq.sinajs.cn/list={sym}",
+        headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0 JingYuan/1.0"},
+    )
+    with _u.urlopen(req, timeout=3) as resp:
+        body = resp.read().decode("gbk", errors="replace")
+    m = _HQ_RE.search(body)
+    if not m or not m.group(1).strip():
+        raise ValueError(f"Sina 五档盘口为空（{sym}）")
+    parts = m.group(1).split(",")
+    if len(parts) < 32:
+        raise ValueError(f"Sina 五档字段数异常（{sym}）：{len(parts)}")
+
+    def _f(v: str) -> float:
+        try:
+            x = float(v)
+            return 0.0 if (x != x or x in (float("inf"), float("-inf"))) else x
+        except Exception:
+            return 0.0
+
+    # Sina 字段：parts[10..19] 为买1~买5(量,价)；parts[20..29] 为卖1~卖5(量,价)
+    buy_labels = ("买一", "买二", "买三", "买四", "买五")
+    sell_labels = ("卖一", "卖二", "卖三", "卖四", "卖五")
+    bids = []
+    for idx, label in enumerate(buy_labels):
+        vol = int(_f(parts[10 + idx * 2]))
+        price = round(_f(parts[11 + idx * 2]), 3)
+        if price > 0:
+            bids.append({"label": label, "price": price, "vol": vol, "lots": int(round(vol / 100.0))})
+    asks_asc = []
+    for idx, label in enumerate(sell_labels):
+        vol = int(_f(parts[20 + idx * 2]))
+        price = round(_f(parts[21 + idx * 2]), 3)
+        if price > 0:
+            asks_asc.append({"label": label, "price": price, "vol": vol, "lots": int(round(vol / 100.0))})
+    asks = list(reversed(asks_asc))
+    if not asks and not bids:
+        raise ValueError(f"Sina 五档暂无有效挂单（{sym}）")
+    trading_date = parts[30].strip()
+    return {
+        "asks": asks,
+        "bids": bids,
+        "trading_date": trading_date,
+        "provenance": {
+            "source": "sina",
+            "endpoint": "hq.sinajs.cn",
+            "fetched_at": now_iso(),
+            "raw_value": sym,
+            "error": None,
+        },
+    }
+
+
 def tencent_realtime(code: str, *, index: bool = False) -> dict:
     """Tencent qt.gtimg.cn 实时快照，国内免费兜底源。"""
     raw = normalize_ticker(code)
@@ -611,7 +684,8 @@ def sina_kline(code: str, n: int = 60) -> dict:
     df = pd.DataFrame(rows)
     for col in ("open", "high", "low", "close"):
         df[col] = pd.to_numeric(df.get(col), errors="coerce")
-    df["volume"] = pd.to_numeric(df.get("volume"), errors="coerce").fillna(0) / 100.0  # 股→手
+    vol_col = df["volume"] if "volume" in df.columns else pd.Series(0, index=df.index)
+    df["volume"] = pd.to_numeric(vol_col, errors="coerce").fillna(0) / 100.0  # 股→手
     df["ma5"] = df["close"].rolling(5).mean()
     df["ma10"] = df["close"].rolling(10).mean()
     df["ma20"] = df["close"].rolling(20).mean()

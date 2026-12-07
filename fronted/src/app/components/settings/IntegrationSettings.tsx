@@ -41,7 +41,7 @@ export function SchedulerSettings() {
   return <section className="space-y-4">
     <div>
       <h2 className="text-sm font-semibold text-foreground">定时收盘巡检</h2>
-      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">应用运行期间按北京时间在 A 股交易日生成复盘和自选体检。桌面端可使用系统托盘保持运行。</p>
+      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">应用运行期间按北京时间在 A 股交易日生成复盘和自选体检。桌面端请保持窗口开启（可最小化到任务栏）；如需 7×24 小时无人值守巡检，推荐使用 Docker / Web 自部署模式。</p>
     </div>
     <div className="grid gap-3 rounded-xl border border-border bg-card p-4 text-xs sm:grid-cols-2">
       <label className="flex items-center gap-2 cursor-pointer"><input type="checkbox" checked={config.enabled} onChange={(event) => setConfig({ ...config, enabled: event.target.checked })} /> 启用交易日巡检</label>

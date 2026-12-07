@@ -282,7 +282,6 @@ export function MarketView({
     }
 
     const timer = window.setTimeout(() => {
-      lastCodeRef.current = code;
       lastChartRef.current = chartKey;
       (async () => {
       try {
@@ -294,6 +293,7 @@ export function MarketView({
           if (isCodeSwitch) setQuoteError(reason);
           return;
         }
+        lastCodeRef.current = code;
         setQuoteError("");
         setStock(qq);
         setDataAsOf(qq.as_of || qq.provenance?.fetched_at || "");

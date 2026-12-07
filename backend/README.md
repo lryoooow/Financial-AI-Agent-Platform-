@@ -43,7 +43,7 @@ Docker Compose 默认启动 `jingyuan` 服务，数据保存在命名卷。原�
 - `engine/` 封装模型网关、LangChain 与 LangGraph、流程路由和事件桥。回合状态限制重复工具调用和配额。
 - `core/` 维护上下文、检索、合规、外部文档隔离和定时巡检。工具调用摘要进入模型，完整数据供界面展示。
 - `tools/` 负责公开数据、确定性金融计算、引文核验及研报导出。`api/` 提供 FastAPI 接口，`db/` 负责 SQLite 幂等迁移和持久化。
-- `run_server.py` 供 Electron 启动本地引擎。`run_web.py` 提供浏览器同源服务。
+- `run_server.py` 为 PyInstaller 独立桌面端入口（内置 `pywebview` 跨平台原生独立窗口，支持 Windows / macOS / Linux）。`run_web.py` 提供自部署同源 Web 服务。
 
 公开行情来源可能限流、延迟或缺少估值字段。缺失数据通过来源状态或空值呈现。模型与外部检索、通知的具体数据流见 [系统架构与数据安全](../README.md#-系统架构与数据安全)。
 

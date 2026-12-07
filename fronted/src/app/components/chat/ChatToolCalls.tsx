@@ -8,7 +8,7 @@ export function ChatToolCalls({ calls, artifacts, onOpen }: {
   const [open, setOpen] = useState(false);
   const pending = calls.filter((call) => call.status === "start");
   return (
-    <div className="mb-2">
+    <div className="mb-2 min-w-0">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
         className="flex h-6 w-full items-center gap-2 rounded px-1 text-left text-xs text-muted-foreground hover:bg-accent">
         {pending.length ? <Loader2 className="size-3.5 animate-spin text-gold" /> : <Database className="size-3.5" />}
@@ -16,8 +16,8 @@ export function ChatToolCalls({ calls, artifacts, onOpen }: {
         <span className="font-mono tabular">{calls.length}</span>
         <ChevronDown className={"size-3.5 transition-transform " + (open ? "rotate-180" : "")} />
       </button>
-      <div className="workbench-disclosure grid transition-[grid-template-rows] duration-150" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
-        <div className="min-h-0 overflow-hidden">
+      <div className="workbench-disclosure grid grid-cols-[minmax(0,1fr)] transition-[grid-template-rows] duration-150" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
+        <div className="min-h-0 min-w-0 overflow-hidden">
           <ul className="max-h-64 space-y-1 overflow-auto border-l pl-3 pt-1">
             {calls.map((call, index) => {
               const artifact = artifacts.find((entry) => entry.call_id === call.call_id);

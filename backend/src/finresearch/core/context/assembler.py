@@ -44,6 +44,44 @@ def _cost(message: DomainMessage) -> int:
     return cost + estimate_tokens(str(message.tool_calls)) + 8
 
 
+def _clip_content(content: str | list[dict], budget: int) -> str | list[dict]:
+    """Clip either plain string content or multimodal/structured content block lists."""
+    if isinstance(content, str):
+        return clip(content, budget)
+    if not isinstance(content, list):
+        return clip(str(content), budget)
+    remaining = max(0, budget)
+    clipped: list = []
+    for block in content:
+        if isinstance(block, dict):
+            btype = block.get("type")
+            if btype in {"image", "image_url"}:
+                if remaining >= 768 or not clipped:
+                    clipped.append(block)
+                    remaining = max(0, remaining - 768)
+                continue
+            if "text" in block and isinstance(block.get("text"), str):
+                if remaining < 1:
+                    continue
+                text = clip(block["text"], remaining)
+                if text:
+                    clipped.append({**block, "text": text})
+                    remaining = max(0, remaining - estimate_tokens(text))
+                continue
+            cost = estimate_tokens(str(block))
+            if cost <= remaining or not clipped:
+                clipped.append(block)
+                remaining = max(0, remaining - cost)
+        else:
+            if remaining < 1:
+                continue
+            text = clip(str(block), remaining)
+            if text:
+                clipped.append(text)
+                remaining = max(0, remaining - estimate_tokens(text))
+    return clipped
+
+
 def _aged_prior_indices(prior: list[DomainMessage], keep_turns: int = _KEEP_PRIOR_TURNS) -> set[int]:
     """Age tool outputs only in older completed turns; never touch recent turns or partial groups."""
     user_starts = [idx for idx, msg in enumerate(prior) if msg.role == "user"]
@@ -63,8 +101,19 @@ def assemble(
         replace(msg, content=_ARCHIVED) if idx in aged else msg
         for idx, msg in enumerate(prior_raw)
     ]
-    # Current active turn (`history[current:]`) is NEVER archived so parallel tool bursts remain intact.
+    # Current active turn (`history[current:]`) is NEVER archived so parallel tool bursts remain intact,
+    # but oversized tool payloads are bounded so they cannot overflow the model context window.
     latest = [msg for group in tool_groups(history[current:]) for msg in group]
+    max_latest = max(512, (budget - system_tokens) * 3 // 4)
+    if sum(map(_cost, latest)) > max_latest:
+        tool_indices = [idx for idx, msg in enumerate(latest) if msg.role == "tool"]
+        if tool_indices:
+            non_tool_cost = sum(_cost(msg) for idx, msg in enumerate(latest) if idx not in tool_indices)
+            per_tool = max(128, (max_latest - non_tool_cost) // len(tool_indices))
+            latest = [
+                replace(msg, content=_clip_content(msg.content, per_tool)) if idx in tool_indices else msg
+                for idx, msg in enumerate(latest)
+            ]
     available = max(0, budget - system_tokens - max(128, sum(map(_cost, latest))))
 
     selected: list[tuple[int, str]] = []
@@ -90,6 +139,9 @@ def assemble(
             break
         available -= cost
         kept.append(group)
+    # Never start assembled history with an orphaned assistant/tool message after reverse truncation.
+    while kept and kept[-1][0].role != "user":
+        kept.pop()
     return [
         *(msg for group in reversed(kept) for msg in group),
         *transient,

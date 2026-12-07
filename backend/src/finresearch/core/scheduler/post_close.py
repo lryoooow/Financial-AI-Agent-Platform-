@@ -99,10 +99,15 @@ async def _finish(run_id: str, **values) -> None:
             await session.commit()
 
 
+_DB_UNAVAILABLE = "__db_unavailable__"
+_MAX_DAILY_RETRIES = 3
+_RETRY_BACKOFFS_S = (60, 180, 600)
+
+
 async def _claim(day: str) -> str | None:
     async with session_scope() as session:
         if session is None:
-            return None
+            return _DB_UNAVAILABLE
         existing = await session.scalar(select(ScheduledRun).where(ScheduledRun.run_date == day))
         if existing is not None:
             if existing.status in ("interrupted", "error"):
@@ -139,9 +144,9 @@ async def _run_recap() -> tuple[str, dict]:
             if task is None or task.status == "error":
                 raise RuntimeError("收盘复盘生成失败。")
         await asyncio.sleep(2)
-    live = routes._LIVE_RUNS.get(task_id)
-    if live and live.bg_task and not live.bg_task.done():
-        live.bg_task.cancel()
+    live = routes._RESEARCH_RUNS.get(task_id)
+    if live and live.task and not live.task.done():
+        live.task.cancel()
     raise RuntimeError("收盘复盘等待超时。")
 
 
@@ -176,30 +181,59 @@ async def _run_claimed(run_id: str, config: dict) -> None:
 
 
 async def scheduler_loop() -> None:
-    async with session_scope() as session:
-        if session is not None:
-            await session.execute(update(ScheduledRun).where(ScheduledRun.status == "running")
-                                  .values(status="interrupted", error_msg="上次进程退出，巡检未完成。"))
-            await session.commit()
+    try:
+        async with session_scope() as session:
+            if session is not None:
+                await session.execute(update(ScheduledRun).where(ScheduledRun.status == "running")
+                                      .values(status="interrupted", error_msg="上次进程退出，巡检未完成。"))
+                await session.commit()
+    except Exception:  # noqa: BLE001
+        logger.warning("启动清理遗留巡检任务失败，将在主循环继续", exc_info=True)
     observed = ""
+    failed_day = ""
+    failed_attempts = 0
+    next_retry_at = 0.0
     while True:
         run_id = None
+        day = ""
         try:
             config, now = await load_config(), now_cst()
             day = now.date().isoformat()
-            if day != observed and due(now, config):
-                run_id = await _claim(day)
-                if run_id:
+            if day != failed_day:
+                failed_day = day
+                failed_attempts = 0
+                next_retry_at = 0.0
+            mono_now = asyncio.get_running_loop().time()
+            if day != observed and due(now, config) and mono_now >= next_retry_at:
+                claimed = await _claim(day)
+                if claimed == _DB_UNAVAILABLE:
+                    next_retry_at = mono_now + 60
+                elif claimed:
+                    run_id = claimed
                     await _run_claimed(run_id, config)
                     observed = day
+                    failed_attempts = 0
                 else:
                     observed = day
         except asyncio.CancelledError:
             if run_id:
-                await _finish(run_id, status="interrupted", error_msg="应用关闭，巡检中断。")
+                try:
+                    await _finish(run_id, status="interrupted", error_msg="应用关闭，巡检中断。")
+                except Exception:  # noqa: BLE001
+                    logger.warning("中断巡检状态落库失败 run_id=%s", run_id, exc_info=True)
             raise
         except Exception:
             logger.exception("收盘定时巡检失败")
             if run_id:
-                await _finish(run_id, status="error", error_msg="巡检或复盘数据处理失败。")
+                try:
+                    await _finish(run_id, status="error", error_msg="巡检或复盘数据处理失败。")
+                except Exception:  # noqa: BLE001
+                    logger.warning("失败巡检状态落库失败 run_id=%s", run_id, exc_info=True)
+            failed_attempts += 1
+            if failed_attempts >= _MAX_DAILY_RETRIES and day:
+                observed = day
+                logger.warning("收盘定时巡检当日重试已达上限 (%d 次)，停止重试 day=%s", _MAX_DAILY_RETRIES, day)
+            else:
+                delay = _RETRY_BACKOFFS_S[min(failed_attempts - 1, len(_RETRY_BACKOFFS_S) - 1)]
+                next_retry_at = asyncio.get_running_loop().time() + delay
         await asyncio.sleep(30)

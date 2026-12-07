@@ -12,6 +12,7 @@ psycopg 单驱动：与 LangGraph AsyncPostgresSaver 共用同一 DATABASE_URL�
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
@@ -42,9 +43,16 @@ def _ensure() -> None:
             create_async_engine,
         )
 
+        from sqlalchemy.engine import URL
+
+        from ..config import app_data_dir, settings
         from ..tools import clean_for_json
 
         url = resolve_db_url()
+        engine_target: str | URL = url
+        if not settings.database_url and url.startswith("sqlite"):
+            raw_path = os.path.join(app_data_dir(), "finresearch.db").replace(os.sep, "/")
+            engine_target = URL.create("sqlite+aiosqlite", database=raw_path)
         kwargs: dict = {
             "future": True,
             "json_serializer": lambda obj: json.dumps(
@@ -65,7 +73,7 @@ def _ensure() -> None:
             kwargs["pool_size"] = 5
             kwargs["max_overflow"] = 5
 
-        _engine = create_async_engine(url, **kwargs)
+        _engine = create_async_engine(engine_target, **kwargs)
 
         if is_sqlite:
             # 每个新连接设 WAL（读写并发：读不再被写阻塞）+ busy_timeout（双保险）+
@@ -134,9 +142,10 @@ async def init_db() -> None:
             await conn.run_sync(Base.metadata.create_all)
             # 加列迁移：research_task.llm_config（前端所选模型，SSE GET 无法带 body，落库持久化）
             await _add_column_if_missing(conn, "research_task", "llm_config", "JSON")
-            await _add_column_if_missing(conn, "chat_conversation", "archived_at", "DATETIME")
+            await _add_column_if_missing(conn, "chat_conversation", "archived_at", "TIMESTAMP")
             # 1.2.0：研究任务可恢复字段（阶段 / 阶段事件流 / 各阶段耗时 / 关联报告 id / 标的名称）
             await _add_column_if_missing(conn, "research_task", "name", "VARCHAR(128)")
+            await _add_column_if_missing(conn, "research_task", "focus_stock", "VARCHAR(32)")
             await _add_column_if_missing(conn, "research_task", "stage", "VARCHAR(32)")
             await _add_column_if_missing(conn, "research_task", "progress_events", "JSON")
             await _add_column_if_missing(conn, "research_task", "timings", "JSON")

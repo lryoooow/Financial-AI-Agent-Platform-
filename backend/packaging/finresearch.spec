@@ -6,8 +6,8 @@
 之前写成相对的 "run_desktop.py"，PyInstaller 按 spec 所在目录(packaging/)解析，
 会去 packaging/run_desktop.py 找而直接报 not found，构建第 0 步就死。
 
-由 build_installer.bat 调用，或：pyinstaller packaging/finresearch.spec --noconfirm --clean
-产物：dist/FinResearch/FinResearch.exe（onedir，连同 _internal 依赖被 Inno Setup 打包）。
+由 scripts/build_windows.ps1 或 CI 调用，或：pyinstaller backend/packaging/finresearch.spec --noconfirm --clean
+产物：dist/JingYuan/JingYuan.exe（Windows/Linux onedir）或 dist/JingYuan.app（macOS 原生应用包）。
 """
 
 import glob
@@ -30,13 +30,13 @@ hiddenimports = []
 # 重型 / 动态导入的库：全量收集（数据 + 二进制 + 子模块）
 # v1.6.0：+psutil（run_server 父进程看门狗的懒导入，显式收集防静态分析漏网）
 # 显式收集 tiktoken 与 trafilatura 传递数据依赖（justext/htmldate/courlan）
-for pkg in ["akshare", "langgraph", "pandas_ta_classic", "chinese_calendar", "psutil", "trafilatura", "tiktoken"]:
+for pkg in ["akshare", "langgraph", "pandas_ta_classic", "chinese_calendar", "psutil", "trafilatura", "tiktoken", "webview"]:
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hiddenimports += h
 
-for optional_pkg in ["justext", "htmldate", "courlan", "tiktoken_ext"]:
+for optional_pkg in ["justext", "htmldate", "courlan", "tiktoken_ext", "clr_loader", "pythonnet"]:
     try:
         d, b, h = collect_all(optional_pkg)
         datas += d
@@ -93,6 +93,12 @@ _tmpl_dir = os.path.join(_SRC_DIR, "finresearch", "report_templates")
 datas += [(f, "finresearch/report_templates") for f in glob.glob(os.path.join(_tmpl_dir, "*.html"))]
 _data_dir = os.path.join(_SRC_DIR, "finresearch", "data")
 datas += [(f, "finresearch/data") for f in glob.glob(os.path.join(_data_dir, "*.json"))]
+_app_ico = os.path.join(_SPEC_DIR, "app.ico")
+if os.path.isfile(_app_ico):
+    datas.append((_app_ico, "finresearch"))
+_logo_png = os.path.join(os.path.dirname(_PROJ_DIR), "assets", "logo-256.png")
+if os.path.isfile(_logo_png):
+    datas.append((_logo_png, "finresearch"))
 _static_dir = os.environ.get("JINGYUAN_FRONTEND_DIST") or os.path.join(_SRC_DIR, "finresearch", "static")
 if os.path.isdir(_static_dir):
     for _root, _dirs, _files in os.walk(_static_dir):
@@ -132,7 +138,7 @@ hiddenimports += [
 ]
 
 a = Analysis(
-    [os.path.join(_PROJ_DIR, "run_server.py")],   # 服务端入口（无窗口）；Electron 作为外壳拉起它
+    [os.path.join(_PROJ_DIR, "run_server.py")],   # 景渊纯 PyInstaller + pywebview 原生桌面端入口
     pathex=[_SRC_DIR],
     binaries=binaries,
     datas=datas,
@@ -154,8 +160,6 @@ a = Analysis(
         "psycopg", "psycopg_binary",
         "langgraph.checkpoint.postgres", "langgraph.checkpoint.postgres.aio",
         "asyncpg",
-        # pythonnet（3.3MB）：.NET 桥接，模块名 clr；akshare + 本项目源码均零引用
-        "clr", "pythonnet", "pythonnet_dotnet", "System", "System.Runtime",
         # 死依赖（pyproject 声明了却源码零 import）
         "empyrical", "empyrical_reloaded", "numpy_financial", "npf",
         # 其他明确不用的重型可选依赖
@@ -178,13 +182,26 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="FinResearch",
-    console=False,   # 真软件：无控制台黑框（调试时临时改 True 看日志）
+    name="JingYuan",
+    console=False,   # 无控制台黑框，通过 pywebview 原生独立窗口呈现工作台
     icon=os.path.join(_SPEC_DIR, "app.ico") if sys.platform == "win32" else None,
 )
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    name="FinResearch",
+    name="JingYuan",
 )
+if sys.platform == "darwin":
+    _mac_icon = _logo_png if os.path.isfile(_logo_png) else None
+    app = BUNDLE(
+        coll,
+        name="JingYuan.app",
+        icon=_mac_icon,
+        bundle_identifier="com.jingyuan.app",
+        info_plist={
+            "CFBundleDisplayName": "景渊 JingYuan",
+            "CFBundleName": "JingYuan",
+            "NSHighResolutionCapable": True,
+        },
+    )

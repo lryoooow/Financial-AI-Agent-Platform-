@@ -5,6 +5,7 @@ langgraph-main/
 deepagents/
 
 # --- 构建产物 ---
+release/
 backend/dist/
 backend/build/
 backend/*.spec

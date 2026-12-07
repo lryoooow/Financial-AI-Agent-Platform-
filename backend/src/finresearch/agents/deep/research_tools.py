@@ -211,36 +211,62 @@ def build_research_tools(
         return f"{name or norm}（{norm}）数据已取回：{_summarize_findings(fv)}。可以生成报告了。"
 
     @tool
-    async def prefetch_industry(industry_name: str) -> str:
-        """取某个行业的估值与资讯数据（申万行业估值 + 该行业相关新闻），用于行业研究。
+    async def prefetch_industry(industry_name: str, stock_code: str = "") -> str:
+        """取某个行业的估值与资讯数据（申万行业估值 + 该行业相关新闻），可选同时取指定代表个股全量数据。
 
-        个股研究请用 prefetch_basics；行业研究（如"研究光伏行业"）用本工具。
+        个股研究请用 prefetch_basics；行业研究（如"研究光伏行业"）用本工具，支持同时传 stock_code
+        以在同一报告中对该指定股票展开深度剖析。
         内部并行取数，返回数据清单摘要而非数值本身。
 
         某项标 ✗ 表示该数据源本次取数失败，报告对应部分会如实标注，不要用记忆去补。
 
         Args:
-            industry_name: 行业名称，如 "光伏" / "半导体" / "白酒"
+            industry_name: 行业名称，如 "光伏" / "半导体" / "白酒" / "人工智能"
+            stock_code: 可选，指定联合分析的 A 股标的代码，如 "600519.SH"
         """
         if call_counts.get("prefetch_industry", 0) >= 2:
             return json.dumps({"error": "行业数据取数重试已达上限，请直接结束任务并说明数据源暂时不可用。"}, ensure_ascii=False)
         call_counts["prefetch_industry"] = call_counts.get("prefetch_industry", 0) + 1
-        _stream_push(f"正在检索「{industry_name}」申万行业估值与行业资讯…")
-        # 行业估值 + 行业新闻并行取。行业新闻用行业名作关键词走 search_news 的东财源
-        # （它接受任意关键词，不止个股代码）。
+        focus_raw = (stock_code or "").strip()
+        if focus_raw:
+            _stream_push(f"正在并行检索「{industry_name}」申万行业估值与指定个股（{focus_raw}）实盘数据…")
+        else:
+            _stream_push(f"正在检索「{industry_name}」申万行业估值与行业资讯…")
+
         async def industry_news():
             if "search_news" in choose_route(query, template).blocked_tools:
                 return None, 0, "user_scope"
             return await _timed_call(_search_news, industry_name, timeout=6, label="industry_news", limit=10)
 
-        iv_res, news_res = await asyncio.gather(
+        async def _fetch_focus_stock(code_arg: str) -> Optional[dict]:
+            if not code_arg:
+                return None
+            ent = await entity_node({"code": code_arg})
+            if ent.get("error"):
+                return {"error": str(ent["error"])}
+            norm = ent.get("normalized_ticker") or code_arg
+            st = {"code": code_arg, "normalized_ticker": norm, "blocked_tools": choose_route(query, "equity_deep").blocked_tools}
+            r_out, m_out = await asyncio.gather(research_node(st), market_node(st))
+            s_findings = ent.get("findings", []) + r_out.get("findings", []) + m_out.get("findings", [])
+            return {
+                "norm": norm,
+                "findings": s_findings,
+                "fv": facts_mod.normalize_findings(s_findings),
+                "citations": r_out.get("citations", []),
+                "risk_flags": m_out.get("risk_flags", []),
+                "timings": {**(r_out.get("timings") or {}), **(m_out.get("timings") or {})},
+            }
+
+        iv_res, news_res, stock_bundle = await asyncio.gather(
             _timed_call(_search_industry, industry_name, 8, timeout=_T_INDUSTRY, label="industry_valuation"),
             industry_news(),
+            _fetch_focus_stock(focus_raw),
         )
         iv, _iv_ms, iv_err = iv_res
         news, _news_ms, _news_err = news_res
 
-        if iv_err or not (iv and iv.get("items")):
+        has_valid_stock = bool(stock_bundle and not stock_bundle.get("error") and stock_bundle.get("fv"))
+        if (iv_err or not (iv and iv.get("items"))) and not has_valid_stock:
             # 区分两种失败，别把数据源挂了说成"行业名称不对"——那会让用户以为是自己输错。
             prov_err = (iv.get("provenance") or {}).get("error") if isinstance(iv, dict) else None
             source_failed = bool(iv_err) or bool(prov_err)
@@ -248,21 +274,107 @@ def build_research_tools(
                 safe_detail = sanitize_err_text(iv_err or prov_err)
                 reason = f"数据源暂时不可用（{safe_detail}），请稍后重试"
             else:
-                reason = f"未找到名为「{industry_name}」的行业，请换个说法（如「光伏」「半导体」「白酒」）"
+                reason = f"未找到名为「{industry_name}」的行业，请换个说法（如「光伏」「半导体」「白酒」「人工智能」）"
             # v1.6.0（审计 E2）：结构化错误 —— 纯字符串会让前端 tool_call 状态显示成
             # 绿色 ok（stream._tool_failed 只认 JSON 里的 error 字段）。
             return json.dumps({"error": f"未能取到行业估值数据：{reason}。无法生成行业报告。"},
                               ensure_ascii=False)
 
-        # 用最匹配的行业（items 已按粒度排序，第一个最具体）作为报告主体
-        top = iv["items"][0]
+        top = (iv.get("items") or [{}])[0] if isinstance(iv, dict) and iv.get("items") else {}
+        matched_via = (iv or {}).get("matched_via") if isinstance(iv, dict) else None
+        # 若经热门赛道映射命中（如「人工智能」→软件开发等），标题保留用户请求的赛道名，同时在事实块透明标注映射明细
+        industry_display = industry_name if (matched_via or not top.get("name")) else str(top.get("name") or industry_name)
         news_items = (news or {}).get("items", []) if isinstance(news, dict) else []
 
-        # 拼成 report_node 认得的 fv 形状：industry_valuation 供 _facts_landscape，
-        # profile.name 供 report_node 取标的名，news 供资讯证据。
+        findings = []
+        citations = []
+        if iv and iv.get("items"):
+            findings.append({
+                "key": "industry",
+                "title": "行业估值",
+                "items": iv.get("items", []),
+                "provenance": iv.get("provenance"),
+            })
+            src_name = "申万宏源研究" if ((iv.get("provenance") or {}).get("source") == "swsresearch") else "申万行业估值"
+            citations.append({
+                "title": f"[行业估值] {top.get('name', industry_display)} · {src_name}",
+                "url": "sw_index_info",
+                "date": str(top.get("as_of") or ""),
+                "kind": "industry",
+            })
+        findings.append({
+            "key": "news",
+            "title": "行业资讯",
+            "items": news_items,
+            "provenance": (news or {}).get("provenance") if isinstance(news, dict) else None,
+        })
+        for n in news_items[:6]:
+            citations.append({
+                "title": "[行业资讯] " + n.get("title", ""),
+                "url": n.get("url", ""),
+                "date": n.get("time", ""),
+                "kind": "news",
+            })
+
+        if has_valid_stock and stock_bundle:
+            s_fv = stock_bundle["fv"]
+            s_quote = s_fv.get("quote") or {}
+            s_prof = s_fv.get("profile") or {}
+            s_norm = stock_bundle["norm"]
+            s_ticker = to_market_ticker(s_norm)
+            s_name = str(s_quote.get("name") or s_prof.get("name") or s_ticker)
+            s_news = s_fv.get("news") if isinstance(s_fv.get("news"), list) else ((s_fv.get("news") or {}).get("items") or [])
+            merged_news = list(s_news or []) + [it for it in news_items if it not in (s_news or [])]
+            fv = {
+                **s_fv,
+                "industry_valuation": iv if (iv and iv.get("items")) else {},
+                "profile": {
+                    **s_prof,
+                    "name": s_name,
+                    "industry": s_prof.get("industry") or s_quote.get("industry") or industry_display,
+                },
+                "news": merged_news[:14],
+                "industry_news": news_items[:8],
+            }
+            findings = stock_bundle["findings"] + findings
+            citations = list(stock_bundle.get("citations") or []) + citations
+            risk_flags = list(stock_bundle.get("risk_flags") or [])
+            data_as_of = str(s_quote.get("as_of") or top.get("as_of") or "")
+            display_title = f"{industry_display} · {s_name}"
+            _emit_summary(
+                {
+                    "code": s_ticker,
+                    "normalized_ticker": s_norm,
+                    "is_industry": False,
+                    "facts": {
+                        **fv,
+                        "quote": {**s_quote, "name": display_title} if s_quote else {"name": display_title},
+                    },
+                },
+                "",
+                header_only=True,
+            )
+            _put(task_id, "findings", findings)
+            _put(task_id, "facts", fv)
+            _put(task_id, "citations", citations)
+            _put(task_id, "risk_flags", risk_flags)
+            _put(task_id, "normalized_ticker", top.get("code", "") or s_ticker)
+            _put(task_id, "is_industry", True)
+            _put(task_id, "industry_name", industry_display)
+            _put(task_id, "focus_stock_code", s_ticker)
+            _put(task_id, "focus_stock_name", s_name)
+            _put(task_id, "data_as_of", data_as_of)
+            _put(task_id, "timings", stock_bundle.get("timings") or {})
+            n_ind = len((iv or {}).get("items") or [])
+            return (
+                f"{display_title}（{s_ticker}）数据已取回：命中 {n_ind} 个申万行业估值，"
+                f"个股数据：{_summarize_findings(s_fv)}。可以生成报告了。"
+            )
+
+        # 纯行业模式：拼成 report_node 认得的 fv 形状
         fv = {
             "industry_valuation": iv,
-            "profile": {"name": top.get("name", industry_name), "industry": top.get("name", "")},
+            "profile": {"name": industry_display, "industry": industry_display},
             "news": news_items,
             "web": [],
             "quote": {},
@@ -274,33 +386,19 @@ def build_research_tools(
             "",
             header_only=True,
         )
-        findings = [
-            {"key": "industry", "title": "行业估值", "items": iv.get("items", []),
-             "provenance": iv.get("provenance")},
-            {"key": "news", "title": "行业资讯", "items": news_items,
-             "provenance": (news or {}).get("provenance") if isinstance(news, dict) else None},
-        ]
-        citations = [
-            {"title": f"[行业估值] {top.get('name','')} · 申万行业估值", "url": "sw_index_info",
-             "date": "", "kind": "industry"},
-        ]
-        for n in news_items[:6]:
-            citations.append({"title": "[行业资讯] " + n.get("title", ""), "url": n.get("url", ""),
-                              "date": n.get("time", ""), "kind": "news"})
-
         _put(task_id, "findings", findings)
         _put(task_id, "facts", fv)
         _put(task_id, "citations", citations)
         _put(task_id, "risk_flags", [])
         _put(task_id, "normalized_ticker", top.get("code", ""))
         _put(task_id, "is_industry", True)
-        _put(task_id, "industry_name", top.get("name", industry_name))
-        _put(task_id, "data_as_of", "")
+        _put(task_id, "industry_name", industry_display)
+        _put(task_id, "data_as_of", str(top.get("as_of") or ""))
 
         warn = "" if (iv.get("levels_ok") or 0) >= (iv.get("levels_total") or 0) else "（行业列表可能不完整）"
         n_ind = len(iv.get("items", []))
         return (
-            f"{top.get('name', industry_name)} 行业数据已取回：命中 {n_ind} 个申万行业估值、"
+            f"{industry_display} 行业数据已取回：命中 {n_ind} 个申万行业估值、"
             f"新闻 {len(news_items)} 条{warn}。可以生成报告了。"
         )
 
@@ -336,6 +434,8 @@ def build_research_tools(
             # 行业研究：告诉 report_node 别把行业代码（801735.SI）当个股过 to_market_ticker
             "is_industry": bool(stored.get("is_industry")),
             "industry_name": str(stored.get("industry_name") or ""),
+            "focus_stock_code": str(stored.get("focus_stock_code") or ""),
+            "focus_stock_name": str(stored.get("focus_stock_name") or ""),
             "write_mode": write_mode,
         }
 

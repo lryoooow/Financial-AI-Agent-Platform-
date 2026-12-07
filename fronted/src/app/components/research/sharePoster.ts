@@ -24,16 +24,28 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+type PyWebViewBridge = {
+  api?: {
+    write_clipboard_image?: (dataUrl: string) => Promise<boolean> | boolean;
+  };
+};
+
 export async function copyPoster(node: HTMLElement): Promise<void> {
   const blob = await renderPoster(node);
-  if (window.finresearch?.clipboard?.writeImageDataUrl) {
-    const ok = await window.finresearch.clipboard.writeImageDataUrl(await blobToDataUrl(blob));
+  if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      return;
+    } catch {
+      // WebView2 / WKWebView 下若 Clipboard API 权限受限，回退至 pywebview 原生剪贴板桥接
+    }
+  }
+  const bridge = (window as Window & { pywebview?: PyWebViewBridge }).pywebview;
+  if (bridge?.api?.write_clipboard_image) {
+    const ok = await bridge.api.write_clipboard_image(await blobToDataUrl(blob));
     if (ok) return;
   }
-  if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-    throw new Error("当前环境无法写入图片剪贴板，请使用「保存高清 PNG」。");
-  }
-  await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+  throw new Error("当前环境无法写入图片剪贴板，请使用「保存高清 PNG」。");
 }
 
 export function savePoster(blob: Blob, name: string): void {

@@ -1,12 +1,11 @@
 {
-  "name": "jingyuan-desktop",
+  "name": "jingyuan-web",
   "private": true,
   "version": "0.1.1",
   "description": "JingYuan - Local-first and self-hostable A-share AI research workbench",
   "author": "lryoooow",
   "packageManager": "pnpm@10.33.0",
   "type": "module",
-  "main": "electron/main.cjs",
   "scripts": {
     "build": "vite build",
     "dev": "vite",
@@ -72,8 +71,6 @@
     "@types/react": "~18.3.31",
     "@types/react-dom": "~18.3.7",
     "@vitejs/plugin-react": "4.7.0",
-    "electron": "^42.5.0",
-    "electron-builder": "^26.15.3",
     "tailwindcss": "4.1.12",
     "typescript": "~5.8.3",
     "vite": "6.3.5"
@@ -83,10 +80,8 @@
       "vite": "6.3.5"
     },
     "onlyBuiltDependencies": [
-      "electron",
       "esbuild",
-      "@tailwindcss/oxide",
-      "electron-winstaller"
+      "@tailwindcss/oxide"
     ]
   }
 }

@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/badge/release-v0.1.1%20Preview-D8B24A)](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Web%20%2F%20Docker-0B1220)](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-365%20passed-10B981)](backend/tests)
+[![Tests](https://img.shields.io/badge/tests-394%20passed-10B981)](backend/tests)
 [![License](https://img.shields.io/badge/license-Personal%20use%20only-8B5CF6)](LICENSE)
 
 [简体中文](README.md) · **English**
@@ -23,8 +23,8 @@
 
 **Highlights in `v0.1.1`:**
 - **Modern Web UI & Aesthetics Overhaul**: Eliminated narrow-rail watchlist price clipping with `.financial-table-compact` and hover/focus-within action pills; added `<meta name="color-scheme">` zero-FOUC dark canvas, warm-gold `accent-color` native controls, and ≥3:1 dark `scrollbar-color`; deduplicated stacked `ModelPicker` bars; refined chat user prompts into muted-gold dark cards; fixed sticky table first-column zebra seams; upgraded to `field-sizing: content` auto-growing inputs and native `<dialog closedby="any">` lightboxes.
-- **6-Workspace Financial Terminal & 10-Module Decoupled Engine**: Covers Market Overview, Market & 5D Watchlist Radar, Deep Research Hub, Multi-Turn Agentic Chat with Artifact Drawer, Report Ledger & Hybrid RAG, and Post-Close Scheduler — backed by an ACL-isolated `engine/` + pure Python `core/` architecture verified by **365 automated backend tests**.
-- **Three Open Distributions**: Self-Hosted Web / Docker, Windows & macOS Desktop Installers, and Ready-to-Run Portable Archives.
+- **6-Workspace Financial Terminal & 10-Module Decoupled Engine**: Covers Market Overview, Market & 5D Watchlist Radar, Deep Research Hub, Multi-Turn Agentic Chat with Artifact Drawer, Report Ledger & Hybrid RAG, and Post-Close Scheduler — backed by an ACL-isolated `engine/` + pure Python `core/` architecture and hardened by a full-module stability audit (**394 automated backend tests**).
+- **Lightweight Pure-PyInstaller Desktop & Self-Hosted Web Distributions**: Completely removed the heavy Electron shell in favor of standalone PyInstaller + pywebview desktop builds (Windows Edge WebView2, macOS `.app` WKWebView, Linux WebKitGTK with isolated Chromium `--app` fallback) alongside Self-Hosted Web / Docker.
 
 ## Three Iron Product Laws
 
@@ -68,20 +68,17 @@ OpenAI-compatible provider gateway (DeepSeek, Qwen, OpenAI, Gemini, GLM, custom 
 
 ---
 
-## Three Ways to Run JingYuan v0.1.1
+## Two Ways to Run JingYuan v0.1.1
 
 Download prebuilt packages from [GitHub Releases](https://github.com/lryoooow/Financial-AI-Agent-Platform-/releases/latest):
 
-### 1. Ready-to-Run Portable Archives (No Installation Required)
-- **Windows Portable ZIP**: `JingYuan-0.1.1-win-x64-portable.zip` — extract anywhere and launch `JingYuan.exe` (stores data in `./portable-data`).
-- **Windows Single-File Portable**: `JingYuan-Portable-0.1.1.exe` — double-click to run directly.
-- **macOS Portable ZIP**: `JingYuan-0.1.1-mac-arm64-portable.zip` (Apple Silicon) / `JingYuan-0.1.1-mac-x64-portable.zip` (Intel).
+### 1. Native Standalone Desktop Apps (Pure PyInstaller + pywebview, No Electron)
+- **Windows x64 Installer**: `JingYuan-Setup-0.1.1.exe` — native Inno Setup wizard; launches as a dedicated native desktop window (Edge WebView2, zero console window, no browser tabs); stores data in `%APPDATA%\FinResearch` across upgrades.
+- **Windows Portable ZIP**: `JingYuan-0.1.1-win-x64-portable.zip` — extract anywhere and double-click `JingYuan.exe` (stores data in `./portable-data`).
+- **macOS Desktop ZIP**: `JingYuan-0.1.1-mac-arm64-portable.zip` (Apple Silicon) / `JingYuan-0.1.1-mac-x64-portable.zip` (Intel) — ad-hoc signed `JingYuan.app` bundle using native WKWebView.
+- **Linux Desktop Tarball**: `JingYuan-0.1.1-linux-x64-portable.tar.gz` — uses system WebKitGTK when available, automatically falling back to an isolated Chromium `--app` window (or system browser).
 
-### 2. Desktop Installers (Windows & macOS)
-- **Windows x64 Installer**: `JingYuan-Setup-0.1.1.exe` (retains existing `%APPDATA%\FinResearch` data across upgrades).
-- **macOS Disk Images**: `JingYuan-0.1.1-mac-arm64.dmg` / `JingYuan-0.1.1-mac-x64.dmg` (`~/Library/Application Support/FinResearch`).
-
-### 3. CLI Startup & Self-Hosted Web Edition
+### 2. CLI Startup & Self-Hosted Web Edition
 
 #### Option A — Docker Compose (Recommended for Server / NAS)
 ```bash
@@ -117,11 +114,11 @@ pnpm --dir fronted install --frozen-lockfile
 VITE_API_BASE=http://127.0.0.1:8000 pnpm --dir fronted dev
 ```
 
-#### Option D — Tests & Desktop Packaging from Source
+#### Option D — Tests & Portable Packaging from Source
 ```bash
 uv run --project backend --locked --extra dev python -m pytest -q backend/tests
 pnpm --dir fronted typecheck
-# Windows desktop bundle (.exe installer + portable .exe + portable .zip):
+# Windows pure-PyInstaller portable archive (outputs to release/):
 .\build_release.bat
 ```
 

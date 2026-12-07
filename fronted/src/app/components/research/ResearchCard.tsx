@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
-  Check, Loader2, ShieldAlert, Link2, Clock3, BrainCircuit, ChevronDown, FileDown, RefreshCw, Sparkles, Square, ExternalLink,
+  Check, Loader2, ShieldAlert, Link2, BrainCircuit, ChevronDown, FileDown, RefreshCw, Sparkles, Square, ExternalLink,
 } from "lucide-react";
 import { TEMPLATES, type TemplateId, type ReportDoc } from "../../data/report";
 import { fmt, signed, trendClass } from "../../lib/format";
@@ -9,6 +9,7 @@ import { StructuredText } from "../../lib/markdown";
 import { api, downloadReportFile, type ResearchRef } from "../../api/client";
 import { useResearchStream } from "../../hooks/useResearchStream";
 import { SharePosterView } from "./SharePosterView";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog";
 
 /**
  * v1.8.0：研究卡片 —— 研究任务以卡片形式嵌入「研究对话」。
@@ -43,10 +44,24 @@ export interface PartialSection {
   thinkingChars?: number;
 }
 
+/** 取数完成即下发的确定性报告骨架（财务表/催化剂/客观风险指标/证据预览/风险/来源/免责声明）。 */
+export interface ReportScaffold {
+  as_of?: string;
+  catalyst?: string;
+  financials?: ReportDoc["financials"];
+  risk_metrics_section?: { title: string; body: string } | null;
+  evidence_section?: { title: string; body: string } | null;
+  risks?: string[];
+  sources?: ReportDoc["sources"];
+  disclaimer?: string;
+}
+
+const TAIL_SECTIONS = ["客观风险指标", "证据分层与数据来源"];
+
 export const SECTION_ORDER: Record<TemplateId, string[]> = {
-  market_recap: ["宽基指数", "成交与广度", "申万一级行业", "当日市场快讯"],
+  market_recap: ["宽基指数", "成交与广度", "申万一级行业与资金流向", "申万一级行业", "市场复盘与主线解读", "次日观察重点", "当日市场快讯"],
   equity_deep: ["技术面分析", "基本面分析", "估值分析", "行业与公司分析"],
-  industry: ["行业景气与竞争格局"],
+  industry: ["行业景气与竞争格局", "重点个股深度剖析"],
   earnings: ["业绩快评"],
   risk: ["风险情景与监测指标"],
 };
@@ -74,7 +89,7 @@ function upsertSection(
   const next = items.slice();
   if (idx === -1) next.push(update({ title, body: "" }));
   else next[idx] = update(items[idx]);
-  const order = SECTION_ORDER[template] ?? [];
+  const order = [...(SECTION_ORDER[template] ?? []), ...TAIL_SECTIONS];
   return next.sort((a, b) => {
     const ai = order.indexOf(a.title);
     const bi = order.indexOf(b.title);
@@ -91,6 +106,7 @@ export function ResearchCard({
   initialError,
   onDone,
   onStatusChange,
+  onGoSettings,
   defaultTrailOpen = false,
 }: {
   research: ResearchRef;
@@ -99,24 +115,34 @@ export function ResearchCard({
   initialError?: string | null;
   onDone?: (r: { id: string; name: string; code: string; template: string; date: string; summary: string }) => void;
   onStatusChange?: (phase: "running" | "done" | "error" | "disconnected") => void;
+  onGoSettings?: () => void;
   defaultTrailOpen?: boolean;
 }) {
   const template = templateOf(research.template);
-  const isInitialDone = initialStatus === "done" && !!initialReportId;
-  const isInitialError = initialStatus === "error";
+  // 仅以组件初次挂载态判定是否走历史归档直出通道：实时任务跑完触发 onDone 回写父组件 status="done" 时，
+  // 绝不能把 liveFlow 翻成 false 导致尚未平滑流式吐完的后半篇突然闪现！
+  const mountedDoneRef = useRef<boolean>(initialStatus === "done" && !!initialReportId);
+  const mountedErrorRef = useRef<boolean>(initialStatus === "error");
+  const isInitialDone = mountedDoneRef.current;
+  const isInitialError = mountedErrorRef.current;
   const [phase, setPhase] = useState<"running" | "done" | "error" | "disconnected">(
     isInitialDone ? "done" : isInitialError ? "error" : "running",
   );
   const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
   const [doc, setDoc] = useState<ReportDoc | null>(null);
+  const [scaffold, setScaffold] = useState<ReportScaffold | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [loadingSavedDoc, setLoadingSavedDoc] = useState<boolean>(isInitialDone);
   const [reportId, setReportId] = useState(initialReportId || "");
   const [stock, setStock] = useState<CurrentStock>({ code: research.code, name: research.name || research.code });
   const [typed, setTyped] = useState("");
+  const [summarySettled, setSummarySettled] = useState<boolean>(isInitialDone);
+  const [allRevealed, setAllRevealed] = useState<boolean>(isInitialDone || isInitialError);
   const [thinking, setThinking] = useState<{ text: string; chars: number } | null>(null);
   const [sections, setSections] = useState<PartialSection[]>([]);
   const [error, setError] = useState(isInitialError ? initialError || "研究任务未完成" : "");
+  const [degradedModalOpen, setDegradedModalOpen] = useState(false);
+  const degradedAlertedRef = useRef(false);
   const [trailOpen, setTrailOpen] = useState(defaultTrailOpen);
   const [collapsed, setCollapsed] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
@@ -139,10 +165,16 @@ export function ResearchCard({
     onStatusChangeRef.current?.(phase);
   }, [phase]);
 
-  // 若 SSE 半开静默而外层轮询已观测到任务落库完成，主动触发一次终态重连以加载报告
+  // 若 SSE 半开静默而外层轮询已观测到任务落库完成，延迟宽限后再触发一次终态重连，避免与正常 done 帧抢跑打断尾字追帧
   useEffect(() => {
-    if ((phase === "running" || phase === "disconnected") && initialStatus === "done") {
+    if (initialStatus !== "done") return;
+    if (phase === "disconnected") {
       setConnectNonce((n) => n + 1);
+      return;
+    }
+    if (phase === "running") {
+      const timer = window.setTimeout(() => setConnectNonce((n) => n + 1), 1500);
+      return () => window.clearTimeout(timer);
     }
   }, [initialStatus, phase]);
 
@@ -207,8 +239,10 @@ export function ResearchCard({
     interface ReplayBuffer {
       toolCalls: ToolCall[];
       typed: string;
+      summarySettled: boolean;
       thinking: { text: string; chars: number } | null;
       sections: PartialSection[];
+      scaffold: ReportScaffold | null;
       stockPatch: Partial<CurrentStock>;
     }
     let replayBuf: ReplayBuffer | null = null;
@@ -219,8 +253,10 @@ export function ResearchCard({
       replayBuf = null;
       setToolCalls(snap.toolCalls);
       setTyped(snap.typed);
+      setSummarySettled(snap.summarySettled);
       setThinking(snap.thinking);
       setSections(snap.sections);
+      if (snap.scaffold) setScaffold(snap.scaffold);
       if (Object.keys(snap.stockPatch).length > 0) {
         setStock((cur) => ({ ...cur, ...snap.stockPatch }));
       }
@@ -260,11 +296,29 @@ export function ResearchCard({
       switch (ev.type) {
         case "replay":
           // 重连回放先在内存缓冲重建，待 replay_end / done / error 到达时一次性原子替换，杜绝重连白屏闪烁
-          replayBuf = { toolCalls: [], typed: "", thinking: null, sections: [], stockPatch: {} };
+          replayBuf = { toolCalls: [], typed: "", summarySettled: false, thinking: null, sections: [], scaffold: null, stockPatch: {} };
           break;
         case "replay_end":
           commitReplayIfActive();
           break;
+        case "scaffold": {
+          const nextScaffold: ReportScaffold = {
+            as_of: ev.as_of || "",
+            catalyst: ev.catalyst || "",
+            financials: ev.financials,
+            risk_metrics_section: ev.risk_metrics_section ?? null,
+            evidence_section: ev.evidence_section ?? null,
+            risks: Array.isArray(ev.risks) ? ev.risks : [],
+            sources: Array.isArray(ev.sources) ? ev.sources : [],
+            disclaimer: ev.disclaimer || "",
+          };
+          if (replayBuf) {
+            replayBuf.scaffold = nextScaffold;
+          } else {
+            setScaffold(nextScaffold);
+          }
+          break;
+        }
         case "sections_reset":
           if (replayBuf) {
             replayBuf.typed = "";
@@ -304,9 +358,10 @@ export function ResearchCard({
           emit(ev.text);
           break;
         case "summary":
-          // 替换语义：单次流式下首帧只带标的头信息（text 为空），正文随后由 summary_token 流出
+          // 替换语义：单次流式下首帧只带标的头信息（text 为空），正文随后由 summary_token 流出；非空 text 代表摘要已收口
           if (replayBuf) {
             replayBuf.typed = ev.text ?? "";
+            if ((ev.text ?? "").trim()) replayBuf.summarySettled = true;
             if (ev.name) replayBuf.stockPatch.name = ev.name;
             if (ev.ticker) replayBuf.stockPatch.code = ev.ticker;
             if (ev.price != null) replayBuf.stockPatch.price = ev.price;
@@ -314,6 +369,7 @@ export function ResearchCard({
             if (ev.changePct != null) replayBuf.stockPatch.changePct = ev.changePct;
           } else {
             setTyped(ev.text ?? "");
+            if ((ev.text ?? "").trim()) setSummarySettled(true);
             if (ev.name || ev.ticker) {
               setStock((cur) => ({
                 ...cur,
@@ -345,6 +401,10 @@ export function ResearchCard({
         case "section_start": {
           const title = ev.title ?? "分析章节";
           const status = ev.type === "section_start" ? "writing" : "queued";
+          if (ev.type === "section_start") {
+            if (replayBuf) replayBuf.summarySettled = true;
+            else setSummarySettled(true);
+          }
           applySections((items) => upsertSection(items, title, template, (cur) => ({
             ...cur,
             status: cur.status === "done" ? "done" : cur.status === "writing" ? "writing" : status,
@@ -353,6 +413,8 @@ export function ResearchCard({
         }
         case "section_thinking": {
           const title = ev.title ?? "分析章节";
+          if (replayBuf) replayBuf.summarySettled = true;
+          else setSummarySettled(true);
           applySections((items) => upsertSection(items, title, template, (cur) => (
             cur.status === "done" ? cur : { ...cur, status: "writing", thinking: ev.text ?? "", thinkingChars: ev.chars ?? 0 }
           )));
@@ -361,6 +423,8 @@ export function ResearchCard({
         case "section_token": {
           const title = ev.title ?? "分析章节";
           const token = ev.text ?? "";
+          if (replayBuf) replayBuf.summarySettled = true;
+          else setSummarySettled(true);
           applySections((items) => upsertSection(items, title, template, (cur) => (
             cur.status === "done" ? cur : { ...cur, status: "writing", body: cur.body + token }
           )));
@@ -368,6 +432,8 @@ export function ResearchCard({
         }
         case "section": {
           const title = ev.title ?? "分析章节";
+          if (replayBuf) replayBuf.summarySettled = true;
+          else setSummarySettled(true);
           applySections((items) => upsertSection(items, title, template, () => ({ title, body: ev.body ?? "", status: "done" })));
           break;
         }
@@ -375,10 +441,18 @@ export function ResearchCard({
           commitReplayIfActive();
           const rep = ev.report as ReportDoc & { ticker?: string; name?: string };
           settleOpenTools("ok");
+          setSummarySettled(true);
           setDoc(rep);
           setReportId(ev.report_id || "");
           setStock((cur) => ({ ...cur, code: rep?.ticker || cur.code, name: rep?.name || cur.name }));
           setPhase("done");
+          if (rep?.llm_degraded || isInitialDone) {
+            setAllRevealed(true);
+          }
+          if (rep?.llm_degraded && !isInitialDone && !degradedAlertedRef.current) {
+            degradedAlertedRef.current = true;
+            setDegradedModalOpen(true);
+          }
           if (!notifiedRef.current) {
             notifiedRef.current = true;
             onDoneRef.current?.({
@@ -419,6 +493,7 @@ export function ResearchCard({
   }, [research.task_id, connectNonce]);
 
   const running = phase === "running";
+  const visuallyStreaming = running || (phase === "done" && !allRevealed && !doc?.llm_degraded);
   const label = TEMPLATES.find((t) => t.id === template)!.label;
   const activeTool = [...toolCalls].reverse().find((c) => c.status === "start");
   const lastEvent = toolCalls.length ? toolCalls[toolCalls.length - 1].events.slice(-1)[0]?.text : "";
@@ -429,9 +504,9 @@ export function ResearchCard({
         <Sparkles className="size-4 text-gold shrink-0" />
         <span className="text-xs px-2 py-0.5 rounded bg-accent text-gold shrink-0">{label}</span>
         <span className="text-sm truncate">{stock.name}<span className="text-muted-foreground tabular ml-1 text-xs">{stock.code !== stock.name ? stock.code : ""}</span></span>
-        <span className={`ml-auto flex items-center gap-1 text-[11px] shrink-0 ${phase === "done" ? "text-down" : phase === "error" ? "text-up" : "text-gold"}`}>
-          {phase === "done" ? <Check className="size-3.5" /> : phase === "error" || phase === "disconnected" ? <ShieldAlert className="size-3.5" /> : <Loader2 className="size-3.5 animate-spin" />}
-          {phase === "done" ? "已完成 · 已入知识库" : phase === "disconnected" ? "连接中断" : phase === "error" ? "未完成" : (activeTool?.label || "研究进行中")}
+        <span className={`ml-auto flex items-center gap-1 text-[11px] shrink-0 ${visuallyStreaming ? "text-gold" : phase === "done" ? (doc?.llm_degraded ? "text-destructive font-medium" : "text-down") : phase === "error" ? "text-up" : "text-gold"}`}>
+          {visuallyStreaming ? <Loader2 className="size-3.5 animate-spin" /> : phase === "done" ? (doc?.llm_degraded ? <ShieldAlert className="size-3.5" /> : <Check className="size-3.5" />) : <ShieldAlert className="size-3.5" />}
+          {visuallyStreaming ? (running ? (activeTool?.label || "研究进行中") : "流式输出中") : phase === "done" ? (doc?.llm_degraded ? "模型异常 · 规则兜底" : "已完成 · 已入知识库") : phase === "disconnected" ? "连接中断" : "未完成"}
         </span>
         {running && (
           <button
@@ -525,20 +600,25 @@ export function ResearchCard({
             </div>
           )}
 
-          {(doc || typed || sections.length > 0 || (running && thinking) || running) && (
+          {(doc || scaffold || typed || sections.length > 0 || (running && thinking) || running) && (
             <ResearchReportView
               doc={doc}
+              scaffold={scaffold}
               stock={stock}
               summary={doc?.summary || typed}
+              summarySettled={summarySettled}
               thinking={thinking}
               sections={doc ? (doc.sections || []).map((s) => ({ ...s, status: "done" as const })) : sections}
               template={template}
               running={running}
+              liveFlow={!isInitialDone}
               incomplete={phase === "error" || phase === "disconnected"}
+              onGoSettings={onGoSettings}
+              onAllRevealed={() => setAllRevealed(true)}
             />
           )}
 
-          {phase === "done" && reportId && (
+          {phase === "done" && reportId && (allRevealed || doc?.llm_degraded) && (
             <div className="flex flex-wrap items-center gap-1.5 px-4 pb-3 -mt-2">
               <span className="text-[11px] text-muted-foreground mr-1">导出</span>
               {doc && <button type="button" className="rounded bg-action px-2 py-1 text-xs text-gold-foreground" onClick={() => setShareOpen(true)}>微信高清长图</button>}
@@ -561,71 +641,259 @@ export function ResearchCard({
           )}
         </>
       )}
+
+      <Dialog open={degradedModalOpen} onOpenChange={setDegradedModalOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-destructive">
+              <ShieldAlert className="size-5 shrink-0" />
+              模型调用失败，已降级为本地模板
+            </DialogTitle>
+            <DialogDescription className="pt-1 text-left space-y-2">
+              <span className="block text-foreground/90 font-medium break-all">
+                原因：{doc?.llm_fallback_reason || "模型服务不可用、认证失败或触发限流"}
+              </span>
+              <span className="block text-xs text-muted-foreground leading-relaxed">
+                本次研究未能连通 AI 模型进行逐字流式撰写，因此系统直接用本地事实规则模板瞬间生成了兜底内容。请检查「设置 → 模型配置」中的 API Key、Base URL 与当前选中模型后重试。
+              </span>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <button
+              type="button"
+              onClick={() => setDegradedModalOpen(false)}
+              className="rounded-md border border-border bg-card px-3 py-1.5 text-xs hover:bg-secondary/60 transition-colors"
+            >
+              我知道了
+            </button>
+            {onGoSettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDegradedModalOpen(false);
+                  onGoSettings();
+                }}
+                className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-gold-foreground hover:brightness-110 transition-all"
+              >
+                去检查模型配置
+              </button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
-export function ResearchReportView({ doc, stock, summary, thinking, sections, template, running, incomplete = false }: {
+export function ResearchReportView({
+  doc,
+  scaffold = null,
+  stock,
+  summary,
+  summarySettled = false,
+  thinking,
+  sections,
+  template,
+  running,
+  liveFlow = false,
+  incomplete = false,
+  onGoSettings,
+  onAllRevealed,
+}: {
   doc: ReportDoc | null;
+  scaffold?: ReportScaffold | null;
   stock: CurrentStock;
   summary: string;
+  summarySettled?: boolean;
   thinking?: { text: string; chars: number } | null;
   sections: PartialSection[];
   template: TemplateId;
   running: boolean;
+  liveFlow?: boolean;
   incomplete?: boolean;
+  onGoSettings?: () => void;
+  onAllRevealed?: () => void;
 }) {
-  const expected = SECTION_ORDER[template] ?? [];
-  const finYears = doc?.financials?.years ?? [];
-  const finRows = doc?.financials?.rows ?? [];
-  const riskItems = doc?.risks ?? [];
-  const sourceItems = doc?.sources ?? [];
-  const visibleSections: (PartialSection & { pending: boolean })[] = running
-    ? [
-        ...expected.map((title) => {
-          const hit = sections.find((item) => item.title === title);
-          return hit ? { ...hit, pending: false } : { title, body: "", pending: true };
-        }),
-        ...sections.filter((item) => !expected.includes(item.title)).map((item) => ({ ...item, pending: false })),
-      ]
-    : sections.map((item) => ({ ...item, pending: false }));
-  const anySectionStarted = sections.some((s) => s.status === "writing" || s.status === "done");
-  const summaryStreaming = running && !anySectionStarted;
+  const effective = doc ?? scaffold;
+  const finYears = effective?.financials?.years ?? [];
+  const finRows = effective?.financials?.rows ?? [];
+  const riskItems = effective?.risks ?? [];
+  const sourceItems = effective?.sources ?? [];
+  const catalystText = effective?.catalyst ?? "";
+  const disclaimerText = effective?.disclaimer ?? "";
+  const asOfText = doc?.as_of || scaffold?.as_of || (running ? "生成中" : "—");
+
+  const instantMode = !liveFlow || Boolean(doc?.llm_degraded) || incomplete;
+
+  // 严格分离主分析章节与底部附录章节：流式阶段只展示真正已开写的主章节，绝不提前堆空壳「排队中」或提前露出尾巴
+  const analysisSections: PartialSection[] = doc
+    ? (doc.sections || [])
+        .filter((s) => !TAIL_SECTIONS.includes(s.title))
+        .map((s) => ({ title: s.title, body: s.body, status: "done" as const }))
+    : sections.filter(
+        (s) =>
+          !TAIL_SECTIONS.includes(s.title) &&
+          (s.status === "writing" || s.status === "done" || Boolean((s.body || "").trim()) || Boolean(s.thinking)),
+      );
+
+  const tailSections: PartialSection[] = doc
+    ? (doc.sections || [])
+        .filter((s) => TAIL_SECTIONS.includes(s.title))
+        .map((s) => ({ title: s.title, body: s.body, status: "done" as const }))
+    : [];
+
+  const anySectionStarted = analysisSections.length > 0;
+  const summarySourceDone = Boolean(doc) || summarySettled || anySectionStarted || (!running && Boolean(summary));
+  const hasPostSummaryBlock = Boolean(catalystText) || (finYears.length > 0 && finRows.length > 0);
+  const tailStartStage = 2 + analysisSections.length;
+  const footerStage = tailStartStage + tailSections.length;
+
+  // 严格自上而下顺序流式状态机：0=摘要 → 1=催化剂与财务表 → 2..2+N-1=各分析章节 → tailStart..=客观风险指标/证据分层 → footerStage=风险/来源/免责
+  const [revealStage, setRevealStage] = useState<number>(() => (instantMode ? 999 : 0));
+  const allRevealedSentRef = useRef<boolean>(instantMode);
+  const onAllRevealedRef = useRef(onAllRevealed);
+  onAllRevealedRef.current = onAllRevealed;
+
+  const advanceStage = (next: number) => {
+    setRevealStage((cur) => (next > cur ? next : cur));
+  };
+
+  useEffect(() => {
+    if (instantMode) {
+      setRevealStage(999);
+      if (!allRevealedSentRef.current) {
+        allRevealedSentRef.current = true;
+        onAllRevealedRef.current?.();
+      }
+      return;
+    }
+    if (!doc && !summary.trim() && analysisSections.length === 0 && revealStage > 0) {
+      setRevealStage(0);
+      allRevealedSentRef.current = false;
+      return;
+    }
+    if (revealStage === 0 && summarySourceDone && !summary.trim()) {
+      advanceStage(1);
+      return;
+    }
+    if (revealStage === 1) {
+      if (!hasPostSummaryBlock) {
+        advanceStage(2);
+        return;
+      }
+      const timer = window.setTimeout(() => advanceStage(2), 140);
+      return () => window.clearTimeout(timer);
+    }
+    if (revealStage >= 2 && revealStage < tailStartStage) {
+      const sec = analysisSections[revealStage - 2];
+      if (sec) {
+        const secSourceDone = Boolean(doc) || sec.status === "done";
+        if (secSourceDone && !(sec.body || "").trim()) {
+          advanceStage(revealStage + 1);
+        }
+      }
+      return;
+    }
+    if (doc && revealStage >= tailStartStage && revealStage < footerStage) {
+      const tailSec = tailSections[revealStage - tailStartStage];
+      if (tailSec && !(tailSec.body || "").trim()) {
+        advanceStage(revealStage + 1);
+      }
+      return;
+    }
+    if (doc && revealStage >= footerStage && !allRevealedSentRef.current) {
+      allRevealedSentRef.current = true;
+      onAllRevealedRef.current?.();
+    }
+  }, [
+    instantMode,
+    revealStage,
+    summarySourceDone,
+    summary,
+    hasPostSummaryBlock,
+    tailStartStage,
+    footerStage,
+    analysisSections,
+    tailSections,
+    doc,
+  ]);
+
+  const postSummaryVisible = instantMode || revealStage >= 1;
+  const tailUnlocked = instantMode || (Boolean(doc) && revealStage >= tailStartStage);
+  const footerVisible = instantMode || (tailUnlocked && revealStage >= footerStage);
+  const isActivelyStreaming = running || (!instantMode && !footerVisible);
+  const waitingForNextSection =
+    !instantMode && running && !doc && revealStage >= 2 && revealStage >= 2 + analysisSections.length;
+
+  const visibleAnalysisSections = instantMode
+    ? analysisSections
+    : analysisSections.slice(0, Math.max(0, revealStage - 1));
+  const visibleTailSections = instantMode
+    ? tailSections
+    : tailUnlocked
+      ? tailSections.slice(0, Math.max(0, revealStage - tailStartStage + 1))
+      : [];
+
   const observationLabel = template === "risk" ? "监测重点" : template === "earnings" ? "后续观察" : template === "industry" ? "行业催化" : "催化剂";
 
   return (
-    <div className="px-5 py-4 max-w-3xl">
+    <div className="px-5 py-4 w-full">
       <div className="border-b border-gold/30 pb-3">
         <h2 className="font-display" style={{ fontSize: 20, fontWeight: 700 }}>
           {stock.name} <span className="text-muted-foreground tabular" style={{ fontSize: 14 }}>({stock.code})</span>
         </h2>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-xs text-muted-foreground">
-          <span>数据时点：{doc?.as_of || (running ? "生成中" : "—")}</span>
+          <span>数据时点：{asOfText}</span>
           {stock.price != null && Number.isFinite(stock.price) && stock.price > 0 && (
             <span className={trendClass(stock.change ?? stock.changePct ?? 0)}>
               现价 {fmt(stock.price)} ({stock.changePct == null ? "—" : `${signed(stock.changePct)}%`})
             </span>
           )}
-          <span className={running ? "text-gold" : "text-down"}>{running ? "一次性流式撰写中" : "数字零幻觉 · 可溯源"}</span>
+          <span className={isActivelyStreaming ? "text-gold" : "text-down"}>{isActivelyStreaming ? "一次性流式撰写中" : "数字零幻觉 · 可溯源"}</span>
         </div>
         {doc?.llm_degraded && (
-          <div className="mt-2 rounded-md border border-gold/30 bg-gold/10 px-2.5 py-1.5 text-[11px] text-gold">
-            提示：本次生成过程中模型服务不可用或触发限流，部分内容已由本地规则兜底生成。
+          <div role="alert" className="mt-2.5 rounded-lg border border-destructive/45 bg-destructive/10 px-3 py-2.5 text-xs text-destructive flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <ShieldAlert className="size-4 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-medium">AI 模型调用失败，当前内容为本地规则模板兜底（未走 AI 流式生成）</p>
+                <p className="text-[11px] text-destructive/90 break-all">
+                  失败原因：{doc.llm_fallback_reason || "模型服务不可用、认证失败或触发限流"}
+                </p>
+              </div>
+            </div>
+            {onGoSettings && (
+              <button
+                type="button"
+                onClick={onGoSettings}
+                className="shrink-0 rounded-md bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground hover:brightness-110 transition-all"
+              >
+                去检查模型配置 →
+              </button>
+            )}
           </div>
         )}
       </div>
 
+      {/* 1. 投资摘要（始终最先流式产出；思考期下方完全留白，绝不提前露出头尾） */}
       <div className="mt-4 rounded-lg border border-gold/20 bg-accent/40 p-3.5">
         <div className="text-xs text-gold mb-1.5">{SUMMARY_LABEL[template]}</div>
         {summary ? (
           <div className="text-sm leading-relaxed text-foreground/90">
-            <StructuredText content={summary} streaming={summaryStreaming} citations={sourceItems} />
+            <StructuredText
+              content={summary}
+              streaming={!instantMode && revealStage === 0}
+              startFromZero={!instantMode}
+              sourceComplete={summarySourceDone}
+              onRevealComplete={() => advanceStage(1)}
+              citations={sourceItems}
+            />
           </div>
         ) : running && thinking ? (
           <div className="text-xs text-muted-foreground">
             <div className="flex items-center gap-2">
               <BrainCircuit className="size-3.5 text-gold animate-pulse" />
-              模型思考中{thinking.chars ? `（已思考 ${thinking.chars} 字）` : ""}，思考完成后从摘要开始一次性写到最后一节…
+              模型思考中{thinking.chars ? `（已思考 ${thinking.chars} 字）` : ""}，思考完成后从摘要开始从头到尾一次性流式撰写…
             </div>
             {thinking.text && <p className="mt-1.5 pl-5 italic text-muted-foreground/60 line-clamp-2 break-all">…{thinking.text}</p>}
           </div>
@@ -636,13 +904,26 @@ export function ResearchReportView({ doc, stock, summary, thinking, sections, te
         ) : (
           <p className="text-xs text-muted-foreground">摘要暂不可用。</p>
         )}
-        {doc?.catalyst && (
-          <p className="text-xs text-muted-foreground mt-2"><span className="text-foreground/70">{observationLabel}：</span>{doc.catalyst}</p>
+        {postSummaryVisible && catalystText && (
+          <motion.p
+            initial={instantMode ? false : { opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+            className="text-xs text-muted-foreground mt-2"
+          >
+            <span className="text-foreground/70">{observationLabel}：</span>{catalystText}
+          </motion.p>
         )}
       </div>
 
-      {doc && finYears.length > 0 && finRows.length > 0 && (
-        <div className="mt-5">
+      {/* 2. 财务分析表（摘要写完后顺着往下展开，绝不抢在摘要前露出） */}
+      {postSummaryVisible && finYears.length > 0 && finRows.length > 0 && (
+        <motion.div
+          initial={instantMode ? false : { opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.18 }}
+          className="mt-5"
+        >
           <h3 className="font-display border-l-[3px] border-gold pl-2.5 mb-2.5" style={{ fontSize: 15, fontWeight: 600 }}>财务分析</h3>
           <div className="overflow-x-auto rounded-lg border border-border">
             <table className="w-full text-xs">
@@ -662,50 +943,82 @@ export function ResearchReportView({ doc, stock, summary, thinking, sections, te
               </tbody>
             </table>
           </div>
+        </motion.div>
+      )}
+
+      {/* 3. 主分析章节（严格逐章从上到下顺序流式产出，前章吐完才开下一章） */}
+      {visibleAnalysisSections.map((sec, idx) => {
+        const myStage = 2 + idx;
+        const secSourceDone = Boolean(doc) || sec.status === "done";
+        return (
+          <div key={sec.title} className="mt-5">
+            <h3 className="font-display border-l-[3px] border-gold pl-2.5 mb-1.5" style={{ fontSize: 15, fontWeight: 600 }}>{sec.title}</h3>
+            {(sec.body || "").trim() ? (
+              <div className="text-sm leading-relaxed text-foreground/80">
+                <StructuredText
+                  content={sec.body}
+                  streaming={!instantMode && revealStage === myStage}
+                  startFromZero={!instantMode}
+                  sourceComplete={secSourceDone}
+                  onRevealComplete={() => advanceStage(myStage + 1)}
+                  citations={sourceItems}
+                />
+              </div>
+            ) : running && sec.thinking ? (
+              <div className="text-xs text-muted-foreground">
+                <div className="flex items-center gap-2">
+                  <BrainCircuit className="size-3.5 text-gold animate-pulse" />
+                  模型思考中{sec.thinkingChars ? `（已思考 ${sec.thinkingChars} 字）` : ""}…
+                </div>
+                <p className="mt-1.5 pl-5 italic text-muted-foreground/60 line-clamp-2 break-all">…{sec.thinking}</p>
+              </div>
+            ) : running ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin text-gold" /> 正在生成本章节…
+              </div>
+            ) : incomplete ? (
+              <p className="text-xs text-muted-foreground">任务未完成，本章节未生成。</p>
+            ) : (
+              <p className="text-xs text-muted-foreground">本章节暂无可展示内容（数据不足或撰写失败）。</p>
+            )}
+          </div>
+        );
+      })}
+
+      {waitingForNextSection && (
+        <div className="mt-4 flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin text-gold" /> 正在继续撰写下一章节…
         </div>
       )}
 
-      {visibleSections.map((sec) => (
-        <div key={sec.title} className="mt-5">
-          <h3 className="font-display border-l-[3px] border-gold pl-2.5 mb-1.5" style={{ fontSize: 15, fontWeight: 600 }}>{sec.title}</h3>
-          {sec.pending ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground/70">
-              <Clock3 className="size-3.5" /> 等待前序内容写完
-            </div>
-          ) : running && sec.status === "queued" && !(sec.body || "").trim() ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground/70">
-              <Clock3 className="size-3.5" /> 排队中 · 前序章节写完后紧接着开始
-            </div>
-          ) : (sec.body || "").trim() ? (
+      {/* 4. 尾部确定性章节（仅在全部主分析章节流式写完后才顺着往下吐出，彻底消除“头尾先出、中间空等”） */}
+      {visibleTailSections.map((sec, j) => {
+        const myStage = tailStartStage + j;
+        return (
+          <div key={sec.title} className="mt-5">
+            <h3 className="font-display border-l-[3px] border-gold pl-2.5 mb-1.5" style={{ fontSize: 15, fontWeight: 600 }}>{sec.title}</h3>
             <div className="text-sm leading-relaxed text-foreground/80">
               <StructuredText
                 content={sec.body}
-                streaming={running && sec.status === "writing"}
+                streaming={!instantMode && revealStage === myStage}
+                startFromZero={!instantMode}
+                sourceComplete={true}
+                onRevealComplete={() => advanceStage(myStage + 1)}
                 citations={sourceItems}
               />
             </div>
-          ) : running && sec.thinking ? (
-            <div className="text-xs text-muted-foreground">
-              <div className="flex items-center gap-2">
-                <BrainCircuit className="size-3.5 text-gold animate-pulse" />
-                模型思考中{sec.thinkingChars ? `（已思考 ${sec.thinkingChars} 字）` : ""}…
-              </div>
-              <p className="mt-1.5 pl-5 italic text-muted-foreground/60 line-clamp-2 break-all">…{sec.thinking}</p>
-            </div>
-          ) : running ? (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-3.5 animate-spin text-gold" /> 正在生成本章节…
-            </div>
-          ) : incomplete ? (
-            <p className="text-xs text-muted-foreground">任务未完成，本章节未生成。</p>
-          ) : (
-            <p className="text-xs text-muted-foreground">本章节暂无可展示内容（数据不足或撰写失败）。</p>
-          )}
-        </div>
-      ))}
+          </div>
+        );
+      })}
 
-      {doc && riskItems.length > 0 && (
-        <div className="mt-5">
+      {/* 5. 风险提示、引用来源与免责声明（最后收尾展露） */}
+      {footerVisible && riskItems.length > 0 && (
+        <motion.div
+          initial={instantMode ? false : { opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.18 }}
+          className="mt-5"
+        >
           <h3 className="font-display border-l-[3px] border-up pl-2.5 mb-1.5 flex items-center gap-2" style={{ fontSize: 15, fontWeight: 600 }}>
             <ShieldAlert className="size-4 text-up" /> 风险提示
           </h3>
@@ -714,11 +1027,16 @@ export function ResearchReportView({ doc, stock, summary, thinking, sections, te
               <li key={`${idx}-${r}`} className="flex items-start gap-2 text-sm text-foreground/80"><span className="text-up mt-0.5">·</span> {r}</li>
             ))}
           </ul>
-        </div>
+        </motion.div>
       )}
 
-      {doc && sourceItems.length > 0 && (
-        <div className="mt-5">
+      {footerVisible && sourceItems.length > 0 && (
+        <motion.div
+          initial={instantMode ? false : { opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.18 }}
+          className="mt-5"
+        >
           <h3 className="font-display border-l-[3px] border-border pl-2.5 mb-1.5" style={{ fontSize: 15, fontWeight: 600 }}>引用来源</h3>
           <ol className="space-y-1">
             {sourceItems.map((s, i) => {
@@ -745,10 +1063,19 @@ export function ResearchReportView({ doc, stock, summary, thinking, sections, te
               );
             })}
           </ol>
-        </div>
+        </motion.div>
       )}
 
-      {doc?.disclaimer && <div className="mt-5 pt-3 border-t border-border text-[11px] leading-relaxed text-muted-foreground/70">{doc.disclaimer}</div>}
+      {footerVisible && disclaimerText && (
+        <motion.div
+          initial={instantMode ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.18 }}
+          className="mt-5 pt-3 border-t border-border text-[11px] leading-relaxed text-muted-foreground/70"
+        >
+          {disclaimerText}
+        </motion.div>
+      )}
     </div>
   );
 }

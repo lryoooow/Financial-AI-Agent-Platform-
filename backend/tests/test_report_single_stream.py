@@ -291,3 +291,108 @@ def test_parser_bold_lead_in_is_not_heading():
 def test_parser_parenthetical_suffix_heading_still_matches():
     enters, _ = _parse(["摘要。\n## 技术面分析（短期）\n技术。"], TITLES)
     assert enters == [1]
+
+
+# ── 彻底根治「前流后闪」回归测试（骨架前置 / 违规即时收口 / 基准快照零阻塞 / 预填 </think>）──
+def test_report_node_emits_scaffold_before_streaming_tokens(monkeypatch):
+    from finresearch.agents.deep.stream import custom_event_to_sse
+    from finresearch.api.routes import _ResearchRuntime
+
+    llm = _FakeLLM(list(_REPORT))
+    monkeypatch.setattr(rep, "build_llm", lambda **_kw: llm)
+    pushed: list = []
+    findings = [
+        {"key": "risk_metrics", "risk": {
+            "annualized_volatility": 0.25, "max_drawdown": -0.18,
+            "beta": 0.9, "sharpe": 1.1, "var_95": 0.02, "cvar_95": 0.03,
+            "as_of": "2026-12-07", "sample_days": 250,
+        }},
+    ]
+    state = dict(_STATE, facts=_FV, findings=findings, write_mode="stream", data_as_of="2026-12-07 10:30")
+    token = rep.PUSH_SINK.set(pushed.append)
+    try:
+        out = asyncio.run(rep.report_node(state))
+    finally:
+        rep.PUSH_SINK.reset(token)
+
+    assert out["draft_report"]["sections"][-1]["title"] == "证据分层与数据来源"
+    types = [p.get("type") for p in pushed if isinstance(p, dict)]
+    assert "report_scaffold" in types
+    assert types.index("report_scaffold") < types.index("section_queued")
+    assert types.index("report_scaffold") < types.index("summary_token")
+
+    scaffold = next(p for p in pushed if isinstance(p, dict) and p.get("type") == "report_scaffold")
+    assert scaffold["financials"]["years"] == ["2024", "2025"]
+    assert scaffold["risk_metrics_section"]["title"] == "客观风险指标"
+    assert scaffold["evidence_section"]["title"] == "证据分层与数据来源"
+    assert "撰写中" in scaffold["evidence_section"]["body"]
+    assert scaffold["risks"] and scaffold["sources"] and scaffold["disclaimer"]
+
+    # SSE 转换与 _ResearchRuntime 幂等回放合并
+    sse_line = custom_event_to_sse(scaffold)
+    assert sse_line and '"type": "scaffold"' in sse_line
+    rt = _ResearchRuntime(task_id="t-scaffold")
+    rt.record(sse_line)
+    rt.record(sse_line)
+    assert sum(1 for f in rt.history if '"type": "scaffold"' in f) == 1
+
+    # 终稿 doc.sections 包含完整权威的「证据分层与数据来源」（10ms 后随 done 送达，不额外增发第 5 条 report_section 兼容旧契约）
+    assert "模型撰写" in out["draft_report"]["sections"][-1]["body"]
+
+
+def test_forbidden_section_closes_immediately_without_waiting_for_next_heading(monkeypatch):
+    # 技术面分析命中禁用词后紧跟大量后续废话；应在模型吐完这些废话之前就立即推送回退段
+    log: list = []
+    text = (
+        "## 投资摘要\n我们认为公司经营稳健。\n"
+        "## 技术面分析\n建议买入该股。" + ("后续冗长分析内容" * 20) + "\n"
+        "## 基本面分析\n营收同比增长，净利润小幅回落。\n"
+        "## 估值分析\n估值与 ROE 匹配度尚可。\n"
+        "## 行业与公司分析\n白酒行业龙头地位稳固。\n"
+    )
+    llm = _FakeLLM(list(text), log=log)
+    monkeypatch.setattr(rep, "build_llm", lambda **_kw: llm)
+    pushed: list = []
+
+    def sink(ev):
+        pushed.append(ev)
+        if isinstance(ev, dict) and ev.get("type") == "report_section":
+            log.append(("closed", ev.get("title")))
+
+    async def main():
+        tok = rep.PUSH_SINK.set(sink)
+        try:
+            specs = rep._section_specs("equity_deep")
+            return await rep._llm_report_stream(dict(_STATE), specs, _FV)
+        finally:
+            rep.PUSH_SINK.reset(tok)
+
+    _summary, results = asyncio.run(main())
+    assert results[0][1] == "template"
+    close_idx = log.index(("closed", "技术面分析"))
+    next_heading_char = text.index("## 基本面分析")
+    next_heading_llm_idx = log.index(("llm", next_heading_char))
+    # 技术面分析必须在模型写到下一节标题之前就已收口（绝不静默冻结）
+    assert close_idx < next_heading_llm_idx
+
+
+def test_base_report_snapshot_is_instant_and_pure_local():
+    from finresearch.core.report_ledger import build_base_report_snapshot
+
+    snap = build_base_report_snapshot({"quote": _QUOTE, "financials": _FINS})
+    assert snap["report_price"] == 1523.0
+    assert snap["report_pb"] == 8.1
+    assert snap["report_pe_ttm"] is None
+    assert snap["snapshot_ts"]
+
+
+def test_stream_accumulator_propagates_orphan_think_closed():
+    from finresearch.engine.model_client import _StreamAccumulator
+
+    acc = _StreamAccumulator()
+    c1 = acc.feed({"choices": [{"delta": {"content": "先想一下估值。"}}]})
+    assert c1 is not None and c1.message.content == "先想一下估值。"
+    c2 = acc.feed({"choices": [{"delta": {"content": "</think>\n## 投资摘要"}}]})
+    assert c2 is not None
+    assert c2.message.additional_kwargs.get("orphan_think_closed") is True
+    assert "## 投资摘要" in c2.message.content

@@ -1,28 +1,26 @@
 """行业维度数据（申万一级/二级/三级行业估值）。
 
-为什么是申万而不是东方财富的行业板块：东财的行业接口（stock_board_industry_name_em /
-stock_board_industry_cons_em）实测在本机网络下必失败（RemoteDisconnected，与
-push2.eastmoney 全市场表同一个症状）；申万三个层级的接口走新浪，实测全通
-（一级 31 行 / 二级 131 行 / 三级 336 行，6s 上下）。
-
-层级选择很重要：一级太粗（31 个，"光伏"只能归到"电力设备"），二级才有"光伏设备"、
-"半导体"、"白酒Ⅱ"这种可用粒度，三级更细（"光伏发电"、"半导体材料"）。
-所以查询时三级全搜，把匹配到的都返回，由调用方/模型挑。
-
-字段里带静态市盈率/TTM市盈率/市净率/静态股息率——这是本项目目前唯一拿得到的估值数据
-（个股级的 PE/PB 只有东财提供，而东财不可达）。
+数据源策略（根因修复：消除对 legulegu.com 单点依赖导致的 HTTP 504 / 20s 超时）：
+1. 主源：申万宏源研究官方指数分析接口（www.swsresearch.com，JSON，冷启动三层合计 ~0.6s，
+   返回最新交易日全部 31 个一级 + 131 个二级 + 336 个三级行业，含 PE / PB / 股息率 / 涨跌幅 / 换手率）。
+2. 备源：乐咕乐股单页 HTML（legulegu.com，带 180s 熔断器，单次快失败，不再用 AkShare 重复打同一失效页）。
+3. 查询匹配：支持去除“行业/板块/赛道/领域/概念”等通用后缀，并对常见热门赛道（人工智能、新能源汽车、
+   创新药、算力、券商等）提供透明的申万官方子行业映射，绝不编造任何估值数字。
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import math
+import re
 import threading
 import time as _time
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-from . import make_provenance
+from . import make_provenance, now_cst
 from ..cache import slow_cache
 
 logger = logging.getLogger(__name__)
@@ -37,8 +35,51 @@ _LEGU_DIV_MAP = {
     "sw_index_second_info": ("申万二级", "level2Items"),
     "sw_index_third_info": ("申万三级", "level3Items"),
 }
+_SWS_LEVEL_MAP = {
+    "sw_index_first_info": ("申万一级", "一级行业"),
+    "sw_index_second_info": ("申万二级", "二级行业"),
+    "sw_index_third_info": ("申万三级", "三级行业"),
+}
+_SW_LOCK = threading.Lock()
 _LEGU_LOCK = threading.Lock()
+_SWS_URL = "https://www.swsresearch.com/institute-sw/api/index_analysis/index_analysis_report/"
 _LEGU_URL = "https://legulegu.com/stockdata/sw-industry-overview"
+_LEGU_FAIL_AT = 0.0
+_LEGU_BREAKER_S = 180.0
+
+_SUFFIX_RE = re.compile(r"(?:产业链|行业|板块|赛道|领域|概念|主题)+$")
+
+# 常见 A 股热门赛道 → 申万官方细分行业透明映射（仅用于字面无直接命中时，数字仍 100% 来自申万实盘估值）
+_INDUSTRY_ALIASES: dict[str, tuple[str, ...]] = {
+    "人工智能": ("软件开发", "IT服务", "计算机设备", "通信设备", "半导体", "垂直应用软件"),
+    "AI": ("软件开发", "IT服务", "计算机设备", "通信设备", "半导体", "垂直应用软件"),
+    "大模型": ("软件开发", "IT服务", "计算机设备", "通信设备", "半导体"),
+    "AIGC": ("软件开发", "IT服务", "游戏", "广告营销", "计算机设备"),
+    "算力": ("通信设备", "计算机设备", "半导体", "IT服务", "元件"),
+    "光模块": ("通信设备", "光学光电子", "元件"),
+    "数据中心": ("IT服务", "通信设备", "计算机设备", "其他电源设备"),
+    "新能源汽车": ("乘用车", "汽车零部件", "锂电池", "电池", "电机"),
+    "新能源车": ("乘用车", "汽车零部件", "锂电池", "电池", "电机"),
+    "电动车": ("乘用车", "汽车零部件", "锂电池", "电池", "电机"),
+    "新能源": ("光伏设备", "风电设备", "电池", "电网设备", "电力设备"),
+    "储能": ("电池", "锂电池", "光伏设备", "电网设备", "其他电源设备"),
+    "锂电": ("电池", "锂电池", "电池化学品", "能源金属"),
+    "创新药": ("化学制药", "生物制品", "医疗服务", "医疗器械"),
+    "生物医药": ("生物制品", "化学制药", "医药生物", "医疗服务"),
+    "芯片": ("半导体", "数字芯片设计", "模拟芯片设计", "集成电路封测", "半导体设备"),
+    "集成电路": ("半导体", "数字芯片设计", "模拟芯片设计", "集成电路封测", "半导体设备"),
+    "券商": ("证券",),
+    "低空经济": ("航空装备", "国防军工", "通用设备"),
+    "无人机": ("航空装备", "国防军工", "通用设备"),
+    "人形机器人": ("机器人", "自动化设备", "电机", "机械设备"),
+    "具身智能": ("机器人", "自动化设备", "电机", "软件开发"),
+    "大消费": ("食品饮料", "家用电器", "社会服务", "商贸零售", "美容护理"),
+    "消费": ("食品饮料", "家用电器", "社会服务", "商贸零售", "美容护理"),
+    "硬科技": ("半导体", "电子", "计算机", "通信", "国防军工"),
+    "科技": ("电子", "计算机", "通信", "半导体"),
+    "红利": ("银行", "煤炭", "电力", "石油石化", "交通运输"),
+    "高股息": ("银行", "煤炭", "电力", "石油石化", "交通运输"),
+}
 
 
 def _parse_legu_div(soup, div_id: str, level_name: str) -> list[dict]:
@@ -78,22 +119,141 @@ def _parse_legu_div(soup, div_id: str, level_name: str) -> list[dict]:
     return out
 
 
-def _populate_all_levels_from_legu(retries: int = 2) -> bool:
-    """单次请求拉取乐咕乐股申万一级/二级/三级全表并同时写入缓存。
+def _parse_sws_rows(rows: list[dict], level_name: str, latest_date: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in rows or []:
+        if latest_date and str(item.get("bargaindate") or "")[:10] != latest_date:
+            continue
+        code = _s(item.get("swindexcode"))
+        name = _s(item.get("swindexname"))
+        if not code or not name or code in seen:
+            continue
+        seen.add(code)
+        full_code = code if code.endswith(".SI") else f"{code}.SI"
+        out.append({
+            "level": level_name,
+            "code": full_code,
+            "name": name,
+            "parent": "",
+            "constituents": 0,
+            "pe_static": None,
+            "pe_ttm": _f(item.get("pe")),
+            "pb": _f(item.get("pb")),
+            "dividend_yield": _f(item.get("dp")),
+            "change_pct": _f(item.get("markup")),
+            "turnover_rate": _f(item.get("turnoverrate")),
+            "as_of": latest_date,
+        })
+    return out
 
-    根因修复：ak.sw_index_first_info / second_info / third_info 底层全部抓取同一个 1.16MB HTML 页面
-    (https://legulegu.com/stockdata/sw-industry-overview)，分别解析 #level1Items / #level2Items /
-    #level3Items。旧实现用 3 线程同时打同一 URL 3 次，极易触发对端限流/截断返回，导致后半页的
-    申万二级/三级报 `'NoneType' object has no attribute 'find_all'`。
-    改为加锁使用 requests（自动启用 gzip 压缩传输，~0.9s）单次拉取同页解析三层，彻底消除并发自撞与截断。
-    """
+
+def _fetch_sws_level(
+    session,
+    index_type: str,
+    start_date: str,
+    end_date: str,
+    headers: dict,
+    timeout: float = 7.0,
+) -> list[dict]:
+    results: list[dict] = []
+    page = 1
+    while page <= 4:
+        params = {
+            "page": str(page),
+            "page_size": "500",
+            "index_type": index_type,
+            "start_date": start_date,
+            "end_date": end_date,
+            "type": "DAY",
+            "swindexcode": "all",
+        }
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Unverified HTTPS request")
+            resp = session.get(_SWS_URL, params=params, headers=headers, timeout=timeout, verify=False)
+        resp.raise_for_status()
+        data = (resp.json() or {}).get("data") or {}
+        batch = data.get("results") or []
+        results.extend(batch)
+        total = int(data.get("count") or 0)
+        if not batch or len(results) >= total or len(batch) < 500:
+            break
+        page += 1
+    return results
+
+
+def _populate_all_levels_from_sws() -> bool:
+    """直连申万宏源研究官方 API 拉取申万一级/二级/三级最新交易日全表并写入缓存（冷启动 ~0.6s）。"""
+    import requests
+    from .market_provider import configure_market_network
+
+    with _SW_LOCK:
+        if all(slow_cache.get(f"sw_industry:{fn}") is not None for _, fn in _LEVELS):
+            return True
+        configure_market_network()
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+        }
+        today = now_cst().date()
+        start_21 = (today - dt.timedelta(days=21)).isoformat()
+        end_d = today.isoformat()
+        try:
+            with requests.Session() as sess:
+                l1_raw = _fetch_sws_level(sess, "一级行业", start_21, end_d, headers)
+                dates = sorted({str(x.get("bargaindate") or "")[:10] for x in l1_raw if x.get("bargaindate")})
+                if not dates:
+                    return False
+                latest = dates[-1]
+                l1_rows = _parse_sws_rows(l1_raw, "申万一级", latest)
+                if not l1_rows:
+                    return False
+                slow_cache.set("sw_industry:sw_index_first_info", l1_rows, ttl=1800)
+
+                def _fetch_sub(fn_name: str, lv_name: str, sws_type: str) -> tuple[str, list[dict]]:
+                    with requests.Session() as sub_sess:
+                        raw = _fetch_sws_level(sub_sess, sws_type, latest, latest, headers)
+                    return fn_name, _parse_sws_rows(raw, lv_name, latest)
+
+                ok_count = 1
+                sub_jobs = (
+                    ("sw_index_second_info", "申万二级", "二级行业"),
+                    ("sw_index_third_info", "申万三级", "三级行业"),
+                )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futs = [pool.submit(_fetch_sub, *job) for job in sub_jobs]
+                    for fut in as_completed(futs):
+                        try:
+                            fn_name, parsed = fut.result()
+                            if parsed:
+                                slow_cache.set(f"sw_industry:{fn_name}", parsed, ttl=1800)
+                                ok_count += 1
+                        except Exception as sub_err:  # noqa: BLE001
+                            logger.warning("申万官方子层级拉取失败：%s", sub_err)
+                slow_cache.set("sw_industry:source", "swsresearch", ttl=1800)
+                return ok_count == len(_LEVELS)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("申万宏源官方行业估值直连失败，准备回退：%s", e)
+            return False
+
+
+def _populate_all_levels_from_legu(retries: int = 0) -> bool:
+    """备用源：单次请求拉取乐咕乐股申万一级/二级/三级全表并写入缓存（带 180s 熔断器，防 504 拖死）。"""
+    global _LEGU_FAIL_AT
     import requests
     from bs4 import BeautifulSoup
     from .market_provider import configure_market_network
 
+    if _time.monotonic() - _LEGU_FAIL_AT < _LEGU_BREAKER_S:
+        return False
+
     with _LEGU_LOCK:
         if all(slow_cache.get(f"sw_industry:{fn}") is not None for _, fn in _LEVELS):
             return True
+        if _time.monotonic() - _LEGU_FAIL_AT < _LEGU_BREAKER_S:
+            return False
         configure_market_network()
         html_text = ""
         headers = {
@@ -104,16 +264,22 @@ def _populate_all_levels_from_legu(retries: int = 2) -> bool:
         }
         for attempt in range(retries + 1):
             try:
-                resp = requests.get(_LEGU_URL, headers=headers, timeout=8)
+                resp = requests.get(_LEGU_URL, headers=headers, timeout=5)
+                if resp.status_code >= 500:
+                    _LEGU_FAIL_AT = _time.monotonic()
+                    logger.warning("乐咕乐股申万行业页返回 HTTP %d，熔断 %ds", resp.status_code, int(_LEGU_BREAKER_S))
+                    return False
                 resp.raise_for_status()
                 html_text = resp.text
                 if "level1Items" in html_text and "level2Items" in html_text and "level3Items" in html_text:
                     break
             except Exception as e:  # noqa: BLE001
-                logger.debug("申万行业全表直连尝试 %d 失败：%s", attempt + 1, e)
+                logger.debug("申万行业乐咕备用尝试 %d 失败：%s", attempt + 1, e)
+                _LEGU_FAIL_AT = _time.monotonic()
                 if attempt < retries:
-                    _time.sleep(0.5)
+                    _time.sleep(0.3)
         if not html_text:
+            _LEGU_FAIL_AT = _time.monotonic()
             return False
         soup = BeautifulSoup(html_text, features="lxml")
         ok_count = 0
@@ -122,10 +288,12 @@ def _populate_all_levels_from_legu(retries: int = 2) -> bool:
             if parsed:
                 slow_cache.set(f"sw_industry:{fn_name}", parsed, ttl=1800)
                 ok_count += 1
+        if ok_count:
+            slow_cache.set("sw_industry:source", "legulegu", ttl=1800)
         return ok_count == len(_LEVELS)
 
 
-def _rows(level_name: str, fn_name: str, retries: int = 2) -> list:
+def _rows(level_name: str, fn_name: str, retries: int = 1) -> list:
     """取单个层级的全部行业行。整表按层级缓存——同一次研究里多次搜索共享。"""
     cache_key = f"sw_industry:{fn_name}"
     cached = slow_cache.get(cache_key)
@@ -135,13 +303,25 @@ def _rows(level_name: str, fn_name: str, retries: int = 2) -> list:
     import akshare as ak
 
     if getattr(ak, "__file__", None):
+        # 真实运行态：主源申万官方 API (~0.6s) → 备源乐咕单页 (熔断快失败)；
+        # 严禁再回落到 ak.sw_index_*_info（底层打同一失效的 legulegu.com，会把 504 放大成 20s 超时）。
         try:
-            _populate_all_levels_from_legu(retries=retries)
+            _populate_all_levels_from_sws()
             cached = slow_cache.get(cache_key)
             if cached is not None:
                 return cached
         except Exception as e:  # noqa: BLE001
-            logger.debug("申万单页三层同解失败，回退 AkShare：%s", e)
+            logger.debug("申万官方全表拉取异常：%s", e)
+
+        try:
+            _populate_all_levels_from_legu(retries=0)
+            cached = slow_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        except Exception as e:  # noqa: BLE001
+            logger.debug("乐咕备用拉取异常：%s", e)
+
+        raise ValueError(f"{level_name} 数据源暂不可用（申万官方与乐咕备用均未返回数据）")
 
     last_err: Optional[Exception] = None
     df = None
@@ -157,7 +337,7 @@ def _rows(level_name: str, fn_name: str, retries: int = 2) -> list:
         except Exception as e:  # noqa: BLE001
             last_err = e
             if attempt < retries:
-                _time.sleep(0.6)
+                _time.sleep(0.4)
     if df is None or df.empty:
         raise ValueError(f"{level_name} 未返回数据" + (f"：{last_err}" if last_err else ""))
     out = []
@@ -201,54 +381,98 @@ def _f(v) -> Optional[float]:
         return None
 
 
+def _normalize_industry_query(q: str) -> str:
+    stripped = _SUFFIX_RE.sub("", q).strip()
+    return stripped or q
+
+
+def _resolve_alias_terms(q: str, q_norm: str) -> tuple[str, ...]:
+    for cand in (q, q_norm, q.upper(), q_norm.upper()):
+        if cand in _INDUSTRY_ALIASES:
+            return _INDUSTRY_ALIASES[cand]
+    # 部分包含匹配：如 "AI算力" / "人工智能应用" 命中 "人工智能" 或 "算力"
+    for key, targets in _INDUSTRY_ALIASES.items():
+        if len(key) >= 2 and (key in q or key in q.upper()):
+            return targets
+    return ()
+
+
 def search_industry(name: str, limit: int = 8) -> dict:
     """按名称搜行业（申万一级/二级/三级全搜），返回匹配行业及其估值。
 
     子串匹配：搜"光伏"能同时命中二级"光伏设备"与三级"光伏发电"，由调用方挑。
+    热门赛道映射：搜"人工智能"/"新能源汽车"/"创新药"等非申万字面词时，透明映射到对应申万官方子行业。
     """
     q = (name or "").strip()
     if not q:
         return {
             "items": [],
-            "provenance": make_provenance(source="sina", endpoint="sw_index_info", error="空查询"),
+            "provenance": make_provenance(source="swsresearch", endpoint="sw_index_info", error="空查询"),
         }
 
-    # 三个层级并行拉：它们互不依赖，串行要 11s+（各约 4s），并行 ~4s。
-    # 别指望调大超时了事——那是财务指标那个 bug 的思路，治标不治本。
-    hits, errors = [], []
+    all_rows: list[dict] = []
+    errors: list[str] = []
     with ThreadPoolExecutor(max_workers=len(_LEVELS)) as pool:
         futures = {pool.submit(_rows, ln, fn): ln for ln, fn in _LEVELS}
         for fut in as_completed(futures):
             level_name = futures[fut]
             try:
-                for row in fut.result():
-                    if q in row["name"]:
-                        hits.append(row)
+                all_rows.extend(fut.result())
             except Exception as e:  # noqa: BLE001
                 logger.info("%s 取数失败：%s", level_name, e)
                 errors.append(f"{level_name}: {e}")
 
-    # 粒度细的排前面（三级 > 二级 > 一级）：搜"光伏"时"光伏设备"比"电力设备"更有用
     order = {"申万三级": 0, "申万二级": 1, "申万一级": 2}
-    hits.sort(key=lambda h: (order.get(h["level"], 9), -(h["constituents"] or 0)))
+    q_norm = _normalize_industry_query(q)
+    matched_via = ""
 
-    # 部分层级失败必须如实上报，不能静默。实测三个层级各自会偶发失败（新浪不稳），
-    # 此时搜"光伏"可能只剩 1 个命中而不是 5 个——若不标注，调用方与模型会把残缺结果
-    # 当成完整结果，以为该行业就这么点数据。这与 deep/tools.py:_normalize 要防的是同一类事：
-    # 残缺数据伪装成完整数据比直接失败更危险。
+    hits = [row for row in all_rows if q in row["name"]]
+    if not hits and q_norm != q:
+        hits = [row for row in all_rows if q_norm in row["name"]]
+
+    if hits:
+        hits.sort(key=lambda h: (order.get(h["level"], 9), -(h["constituents"] or 0)))
+    else:
+        alias_terms = _resolve_alias_terms(q, q_norm)
+        if alias_terms:
+            seen_keys: set[tuple[str, str]] = set()
+            ranked: list[tuple[int, int, int, int, dict]] = []
+            # 映射主题优先精确命中目标子行业，再按申万二级 > 三级 > 一级排序
+            alias_level_order = {"申万二级": 0, "申万三级": 1, "申万一级": 2}
+            for term_idx, term in enumerate(alias_terms):
+                for row in all_rows:
+                    rname = row["name"]
+                    if term in rname:
+                        key = (row.get("level", ""), row.get("code", "") or rname)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        exact_rank = 0 if rname.rstrip("ⅡⅢ") == term else 1
+                        ranked.append((term_idx, exact_rank, alias_level_order.get(row["level"], 9), -(row["constituents"] or 0), row))
+            ranked.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+            hits = [item[4] for item in ranked]
+            if hits:
+                matched_via = "、".join(dict.fromkeys(h["name"] for h in hits[:4]))
+
     err = None
     if errors:
         missing = "、".join(e.split(":")[0] for e in errors)
         err = f"部分层级取数失败（{missing}），结果可能不完整：{'; '.join(errors)[:160]}"
 
-    return {
+    source = slow_cache.get("sw_industry:source") or "swsresearch"
+    raw_val = f"{q} -> {matched_via}" if matched_via else q
+    out = {
         "items": hits[: max(1, int(limit))],
         "levels_ok": len(_LEVELS) - len(errors),
         "levels_total": len(_LEVELS),
         "provenance": make_provenance(
-            source="sina", endpoint="sw_index_info", raw_value=q, error=err
+            source=source, endpoint="sw_index_info", raw_value=raw_val, error=err
         ),
     }
+    if matched_via:
+        out["matched_via"] = matched_via
+        out["requested_query"] = q
+    return out
 
 
 def list_industries(level: str = "申万一级") -> dict:
@@ -258,19 +482,21 @@ def list_industries(level: str = "申万一级") -> dict:
         return {
             "items": [],
             "provenance": make_provenance(
-                source="sina", endpoint="sw_index_info", raw_value=level,
+                source="swsresearch", endpoint="sw_index_info", raw_value=level,
                 error=f"未知层级 {level}，可选：{'/'.join(x[0] for x in _LEVELS)}",
             ),
         }
     try:
+        rows = _rows(*match)
+        source = slow_cache.get("sw_industry:source") or "swsresearch"
         return {
-            "items": _rows(*match),
-            "provenance": make_provenance(source="sina", endpoint=match[1], raw_value=level),
+            "items": rows,
+            "provenance": make_provenance(source=source, endpoint=match[1], raw_value=level),
         }
     except Exception as e:  # noqa: BLE001
         return {
             "items": [],
             "provenance": make_provenance(
-                source="sina", endpoint=match[1], raw_value=level, error=str(e)
+                source="swsresearch", endpoint=match[1], raw_value=level, error=str(e)
             ),
         }

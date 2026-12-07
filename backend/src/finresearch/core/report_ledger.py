@@ -83,12 +83,22 @@ def _within_days(left_iso: str | None, right_date: dt.date | None, max_days: int
     return abs((right_date - left_date).days) <= max_days
 
 
-async def capture_report_snapshot(symbol: str, doc: dict) -> dict:
+def build_base_report_snapshot(doc: dict) -> dict:
+    """零网络 I/O 提取报告落库瞬间的行情与财务基准快照（确保 done 零延迟发出且对账单立即可用）。"""
     quote = doc.get("quote") or {}
-    snapshot = {
-        **_quote_fields(quote), **_finance(doc.get("financials") or {}),
-        "snapshot_ts": now_iso(), "provenance": {"quote": quote.get("provenance")},
-    }
+    return clean_for_json({
+        **_quote_fields(quote),
+        **_finance(doc.get("financials") or {}),
+        "snapshot_ts": now_iso(),
+        "provenance": {"quote": quote.get("provenance")},
+    })
+
+
+async def enrich_report_snapshot(symbol: str, doc: dict, base: dict | None = None) -> dict:
+    """在 done 发出后异步补采历史估值（PE_TTM）与沪深300基准收盘价。"""
+    quote = doc.get("quote") or {}
+    snapshot = dict(base) if isinstance(base, dict) else build_base_report_snapshot(doc)
+    snapshot["provenance"] = dict(snapshot.get("provenance") or {"quote": quote.get("provenance")})
     stamp = _stamp(quote)
     if stamp is None or not quote_usable(quote) or not quote.get("trading_date"):
         return clean_for_json(snapshot)
@@ -113,6 +123,10 @@ async def capture_report_snapshot(symbol: str, doc: dict) -> dict:
         snapshot["provenance"]["benchmark"] = {"source": "eastmoney", "endpoint": "stock_zh_index_daily_em"}
     snapshot["snapshot_ts"] = now_iso()
     return clean_for_json(snapshot)
+
+
+async def capture_report_snapshot(symbol: str, doc: dict) -> dict:
+    return await enrich_report_snapshot(symbol, doc, build_base_report_snapshot(doc))
 
 
 def _growth(old: float | None, new: float | None) -> float | None:

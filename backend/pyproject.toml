@@ -72,8 +72,10 @@ dependencies = [
 
 [project.optional-dependencies]
 pdf = ["weasyprint>=61"]               # 可选（默认 PDF 走 reportlab，无需本项）
-packaging = ["pyinstaller>=6.0"]       # 打包成 exe
-# v1.6.0：desktop(pywebview) 入口已移除（Electron 是唯一桌面外壳），extra 一并删除
+packaging = [                          # 桌面端原生独立窗口（pywebview）+ PyInstaller 打包
+  "pyinstaller>=6.0",
+  "pywebview>=6.0",
+]
 server = [                             # PostgreSQL 检查点（仅服务端部署用，桌面不装）
   "psycopg[binary]>=3.1.18",
   "langgraph-checkpoint-postgres>=0.2.0",

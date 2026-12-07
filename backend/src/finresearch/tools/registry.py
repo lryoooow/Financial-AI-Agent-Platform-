@@ -406,7 +406,12 @@ async def verify_citation(quote: str, source_text: str) -> dict:
 async def mcp_call(server_id: str, tool_name: str, arguments: dict) -> dict:
     from ..mcp.service import run
 
-    result = await run(server_id, tool_name, arguments)
+    try:
+        result = await run(server_id, tool_name, arguments)
+    except Exception as exc:  # noqa: BLE001
+        return _fail("mcp", tool_name, f"MCP 调用失败：{exc}")
+    if not isinstance(result, dict):
+        result = {"content": result}
     raw_content = result.get("content")
     if isinstance(raw_content, list):
         parts = [

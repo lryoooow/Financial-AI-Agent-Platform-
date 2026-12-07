@@ -128,6 +128,18 @@ def custom_event_to_sse(data: Any) -> Optional[str]:
     if not isinstance(data, dict):
         return None
     kind = data.get("type")
+    if kind == "report_scaffold":
+        return sse.sse({
+            "type": "scaffold",
+            "as_of": data.get("as_of") or "",
+            "catalyst": data.get("catalyst") or "",
+            "financials": data.get("financials") or {"years": [], "rows": []},
+            "risk_metrics_section": data.get("risk_metrics_section"),
+            "evidence_section": data.get("evidence_section"),
+            "risks": data.get("risks") or [],
+            "sources": data.get("sources") or [],
+            "disclaimer": data.get("disclaimer") or "",
+        })
     if kind == "report_progress":
         text = data.get("text", "")
         return sse.sse({"type": "tool", "text": text, "report_stage": True}) if text else None

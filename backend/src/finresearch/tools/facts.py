@@ -37,24 +37,32 @@ def to_float(v: Any) -> Optional[float]:
 
     state 里数值常见形态：1234.56、"15.0%"、"50.00亿"、"—"。
     """
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         f = float(v)
         if f != f or f in (float("inf"), float("-inf")):  # NaN / inf
             return None
         return f
-    s = str(v).strip()
-    if not s or s in ("—", "nan", "NaN", "None"):
+    s = str(v).strip().replace(",", "").replace("，", "")
+    if not s or s.lower() in ("—", "nan", "none", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
         return None
     try:
         if s.endswith("%"):
-            return float(s[:-1])
-        if s.endswith("亿"):
-            return float(s[:-1])
-        if s.endswith("万"):
-            return float(s[:-1]) / 10000.0
-        return float(s.replace(",", ""))
+            val = float(s[:-1])
+        elif s.endswith("亿元"):
+            val = float(s[:-2])
+        elif s.endswith("亿"):
+            val = float(s[:-1])
+        elif s.endswith("万元"):
+            val = float(s[:-2]) / 10000.0
+        elif s.endswith("万"):
+            val = float(s[:-1]) / 10000.0
+        else:
+            val = float(s)
+        if val != val or val in (float("inf"), float("-inf")):
+            return None
+        return val
     except Exception:  # noqa: BLE001
         return None
 

@@ -105,13 +105,20 @@ class EphemeralContextMiddleware(AgentMiddleware):
             for idx, msg in enumerate(raw_msgs)
             if (converted := _to_domain(msg, preserve_reasoning=(idx >= last_human))) is not None
         ]
-        # LangChain handles the static system prefix separately from message history.
+        # LangChain handles the static system prefix and tool schemas separately from message history.
         system = getattr(request.system_message, "content", "")
+        raw_tools = getattr(request, "tools", None) or []
+        tools_tokens = sum(
+            estimate_tokens(str(getattr(tool, "name", "")))
+            + estimate_tokens(str(getattr(tool, "description", "")))
+            + 64
+            for tool in raw_tools
+        )
         window = state.context_budget or 64000
         assembled = assemble(
             messages, state.context,
             budget=max(256, window - min(4096, window // 5)),
-            system_tokens=estimate_tokens(str(system)) + 8,
+            system_tokens=estimate_tokens(str(system)) + min(tools_tokens, max(2048, window // 4)) + 8,
         )
         return request.override(messages=[_framework_message(msg) for msg in assembled])
 

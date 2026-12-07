@@ -235,7 +235,8 @@ dialog::backdrop {
 .workbench-copy {
   font-size: 0.875rem;
   line-height: 1.65;
-  max-inline-size: 68ch;
+  width: 100%;
+  max-inline-size: 100%;
   overflow-wrap: break-word;
   text-wrap: pretty;
 }
@@ -245,6 +246,7 @@ dialog::backdrop {
 }
 .table-scroll-region {
   overflow: auto;
+  inline-size: 100%;
   max-inline-size: 100%;
   overscroll-behavior: contain;
 }
