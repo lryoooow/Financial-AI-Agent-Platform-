@@ -1,8 +1,7 @@
 name: Build and release JingYuan
 
+# 默认走本地测试与本地构建上传（scripts/build_windows.ps1），不自动触发云端 runner；仅保留手动触发入口。
 on:
-  push:
-    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
